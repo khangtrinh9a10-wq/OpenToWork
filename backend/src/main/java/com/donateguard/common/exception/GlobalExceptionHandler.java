@@ -80,8 +80,8 @@ public class GlobalExceptionHandler {
 
     @ExceptionHandler(Exception.class)
     public ResponseEntity<ErrorResponse> handleGeneric(Exception ex) {
-        // Never log raw request body or PII; only log exception class name
-        log.error("Unhandled backend error: {}", ex.getClass().getSimpleName());
+        // Never log raw request body or PII; log exception class and safe diagnostic message
+        log.error("Unhandled backend error: {} ({})", ex.getClass().getSimpleName(), ex.getMessage());
         return build(HttpStatus.INTERNAL_SERVER_ERROR, "INTERNAL_ERROR",
                 "Hệ thống đang gặp sự cố tạm thời. Vui lòng thử lại sau.", true);
     }

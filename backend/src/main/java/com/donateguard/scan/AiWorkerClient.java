@@ -9,10 +9,11 @@ import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.core.io.ByteArrayResource;
 import org.springframework.http.HttpEntity;
+import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
-import org.springframework.http.client.MultipartBodyBuilder;
 import org.springframework.stereotype.Component;
+import org.springframework.util.LinkedMultiValueMap;
 import org.springframework.util.MultiValueMap;
 import org.springframework.web.client.RestClient;
 import org.springframework.web.client.RestClientException;
@@ -72,7 +73,7 @@ public class AiWorkerClient {
     }
 
     // Compatible with both contract spec and Long's current ai/app/main.py payload
-    public record WorkerAiDetails(String status, List<String> checks, List<String> links) {}
+    public record WorkerAiDetails(String status, List<String> checks, List<Object> links) {}
 
     public record AnalyzeAiResponse(
             String aiStatus,
@@ -108,20 +109,20 @@ public class AiWorkerClient {
     }
 
     public ExtractResponse extract(String text, String qrRawPayload, List<MultipartFile> images) {
-        MultipartBodyBuilder builder = new MultipartBodyBuilder();
+        MultiValueMap<String, Object> body = new LinkedMultiValueMap<>();
         if (text != null && !text.isBlank()) {
-            builder.part("text", text);
+            body.add("text", text);
         }
         if (qrRawPayload != null && !qrRawPayload.isBlank()) {
-            builder.part("qr_raw_payload", qrRawPayload);
+            body.add("qr_raw_payload", qrRawPayload);
         }
-        attachImages(builder, images);
+        attachImages(body, images);
 
         try {
             ExtractResponse response = aiWorkerRestClient.post()
                     .uri("/v1/extract")
                     .contentType(MediaType.MULTIPART_FORM_DATA)
-                    .body(builder.build())
+                    .body(body)
                     .retrieve()
                     .body(ExtractResponse.class);
             if (response == null) {
@@ -149,18 +150,17 @@ public class AiWorkerClient {
     }
 
     public AnalyzeAiResponse analyzeAi(String redactedText, boolean needOcr, List<MultipartFile> images) {
-        MultipartBodyBuilder builder = new MultipartBodyBuilder();
+        MultiValueMap<String, Object> body = new LinkedMultiValueMap<>();
         if (redactedText != null && !redactedText.isBlank()) {
-            builder.part("redacted_text", redactedText);
+            body.add("redacted_text", redactedText);
         }
-        builder.part("need_ocr", String.valueOf(needOcr));
-        builder.part("use_ai", "true");
+        body.add("need_ocr", String.valueOf(needOcr));
+        body.add("use_ai", "true");
         if (needOcr) {
-            attachImages(builder, images);
+            attachImages(body, images);
         }
 
         try {
-            MultiValueMap<String, HttpEntity<?>> body = builder.build();
             AnalyzeAiResponse response = aiWorkerRestClient.post()
                     .uri("/v1/analyze-ai")
                     .contentType(MediaType.MULTIPART_FORM_DATA)
@@ -175,7 +175,7 @@ public class AiWorkerClient {
         }
     }
 
-    private void attachImages(MultipartBodyBuilder builder, List<MultipartFile> images) {
+    private void attachImages(MultiValueMap<String, Object> body, List<MultipartFile> images) {
         if (images == null || images.isEmpty()) {
             return;
         }
@@ -199,7 +199,9 @@ public class AiWorkerClient {
                         return filename;
                     }
                 };
-                builder.part("images", resource).contentType(mediaType);
+                HttpHeaders headers = new HttpHeaders();
+                headers.setContentType(mediaType);
+                body.add("images", new HttpEntity<>(resource, headers));
             } catch (IOException ex) {
                 throw new AppException(HttpStatus.BAD_REQUEST, "INVALID_IMAGE",
                         "Không thể đọc tệp hình ảnh tải lên.", false);

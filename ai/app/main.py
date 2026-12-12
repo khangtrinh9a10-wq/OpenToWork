@@ -55,7 +55,15 @@ def read_inputs(text, images, raw, need_ocr):
             accounts, issues = decode(blob)
             hashes = image_hash.compute_hashes(blob)
             if hashes:
-                img_hashes.append(hashes)
+                img_hashes.append(
+                    {
+                        "file_index": i - 1,
+                        "phash_hex": hashes["phash"],
+                        "dhash_hex": hashes["dhash"],
+                        "phash": hashes["phash"],
+                        "dhash": hashes["dhash"],
+                    }
+                )
             if need_ocr:
                 result = recognize_with_fallback(blob, require_account=True)
                 if result is None:

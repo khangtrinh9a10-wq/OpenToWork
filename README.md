@@ -4,32 +4,66 @@ Hệ thống hỗ trợ xác minh thông tin kêu gọi quyên góp tại Việt
 
 ---
 
-## 1. Kiến trúc luồng xử lý
+## 1. Chạy toàn bộ dự án chỉ bằng 1 lệnh (`app.py`)
+
+Từ thư mục gốc `OpenToWork/`, tệp [app.py](app.py) sẽ tự nạp `.env` (nếu có), tự khởi tạo `ai/.venv` / `frontend/node_modules` khi thiếu, tự tìm JDK 25 và khởi chạy đồng thời cả 3 dịch vụ:
+- **Frontend Next.js**: `http://localhost:3000`
+- **Backend Java Spring Boot**: `http://127.0.0.1:8080`
+- **AI Worker FastAPI (Swagger)**: `http://127.0.0.1:8000/docs`
+
+### Windows (PowerShell)
+```powershell
+git clone https://github.com/khangtrinh9a10-wq/OpenToWork.git
+Set-Location OpenToWork
+
+# Chuẩn bị biến môi trường (tùy chọn cho Gemini & Supabase dùng chung)
+Copy-Item .env.example .env
+
+# Chạy toàn bộ dự án (AI + Backend + Frontend)
+python app.py
+```
+
+### Tùy chọn dòng lệnh của `app.py`
+```powershell
+python app.py --only ai       # Chỉ chạy AI Worker (:8000)
+python app.py --no-frontend   # Chỉ chạy AI + Backend
+python app.py --smoke         # Chạy toàn bộ, kiểm tra E2E rồi tự tắt sạch
+```
+
+> **Yêu cầu môi trường**:
+> - **AI Worker**: Python 3.10–3.12 (chỉ cần `requirements.txt` ở gốc; dùng `.\ai\.venv\Scripts\python.exe app.py` nếu máy đã có `ai/.venv`).
+> - **Backend**: JDK 25 (`winget install EclipseAdoptium.Temurin.25.JDK`).
+> - **Frontend**: Node.js >= 20 & npm.
+
+---
+
+## 2. Kiến trúc luồng xử lý
 
 ```text
-[Frontend (frontend/ - Huy)]
+[Frontend (frontend/ - Next.js :3000)]
         │  Gửi text / link / ảnh QR
         ▼
-[Backend (backend/ - Hào)]
-        │  Tải bài công khai hợp lệ, che dữ liệu nhạy cảm, đối chiếu PostgreSQL
+[Backend (backend/ - Spring Boot :8080)]
+        │  Che dữ liệu nhạy cảm, đối chiếu Supabase PostgreSQL, ghi scan_audit_logs
         ▼
-[AI Worker (ai/ - Long)]  ──►  VietQR (zxing-cpp) + OCR 2 tầng + pHash/dHash + E5 + Gemini
+[AI Worker (ai/ - FastAPI :8000)]  ──►  VietQR + OCR 2 tầng + pHash/dHash + E5 + Gemini
 ```
 
 ---
 
-## 2. Cấu trúc thư mục dự án
+## 3. Cấu trúc thư mục dự án
 
 ```text
 OpenToWork/
-├── ai/                    # Dịch vụ AI Worker (FastAPI, OCR, VietQR, Hybrid E5, Gemini) — Long
-├── backend/               # Backend API (Java/Spring) & PostgreSQL schema/seed — Hào
+├── app.py                 # Bộ khởi chạy chung toàn bộ dự án (AI + Backend + Frontend)
+├── ai/                    # Dịch vụ AI Worker (FastAPI, OCR, VietQR, Hybrid E5, Gemini)
+├── backend/               # Backend API (Java 25 / Spring Boot) & PostgreSQL schema/seed
 │   └── database/
-├── frontend/              # Giao diện người dùng (Next.js PWA) — Huy
+├── frontend/              # Giao diện người dùng (Next.js PWA)
 ├── AGENTS.md              # Quy ước phân quyền & quy trình làm việc nhóm
 ├── CONTRACT.md            # Hợp đồng dữ liệu chuẩn giữa AI ↔ Backend ↔ Frontend & Supabase
 ├── README.md              # Hướng dẫn tổng quan và khởi chạy đa nền tảng
-├── requirements.txt       # Thư viện Python runtime dùng chung ở gốc (chỉ cần cài file này để chạy)
+├── requirements.txt       # Thư viện Python runtime dùng chung ở gốc
 ├── requirements-dev.txt   # Thư viện dev (pytest, ruff) kế thừa từ requirements.txt
 ├── .env.example           # Mẫu biến môi trường cho toàn team
 └── .gitignore             # Chặn .env, .venv, SQLite, __pycache__, node_modules, HANDOFF.md
@@ -37,75 +71,36 @@ OpenToWork/
 
 ---
 
-## 3. Phân công thành viên Hackathon
+## 4. Chạy riêng lẻ từng module (khi phát triển độc lập)
 
-| Thành viên | Vai trò | Phạm vi chính |
-|---|---|---|
-| **Long** | Trưởng nhóm / AI Engineer | `ai/**`, `requirements*.txt`, `CONTRACT.md`, điều phối kiến trúc chung |
-| **Hào** | Backend Engineer | `backend/**`, `backend/database/**`, `contracts/**`, `api-spec.md` |
-| **Huy** | Frontend Engineer | `frontend/**`, `pitch/**` |
-| **Khang** | Infra / QA / Data | `infra/**`, `.github/workflows/**`, `data/**`, `tools/**`, `tests/e2e/**` |
-
----
-
-## 4. Chạy nhanh AI Worker trên mọi máy (Windows / macOS / Linux)
-
-Người dùng trên máy mới **chỉ cần Python 3.10–3.12 và tệp `requirements.txt` ở gốc** là chạy được ngay (không bắt buộc có `.env`, mặc định tự dùng kho mẫu cục bộ + fallback offline an toàn):
-
-### Windows (PowerShell)
+### AI Worker (`ai/`, cổng `8000`)
 ```powershell
-git clone https://github.com/khangtrinh9a10-wq/OpenToWork.git
-Set-Location OpenToWork
-
 py -3.12 -m venv ai\.venv
 .\ai\.venv\Scripts\python.exe -m pip install -r requirements.txt
 .\ai\.venv\Scripts\python.exe ai\run.py
 ```
 
-### macOS / Linux (bash/zsh)
-```bash
-git clone https://github.com/khangtrinh9a10-wq/OpenToWork.git
-cd OpenToWork
-
-python3 -m venv ai/.venv
-ai/.venv/bin/python -m pip install -r requirements.txt
-ai/.venv/bin/python ai/run.py
-```
-
-Mở trình duyệt tới Swagger UI: **http://127.0.0.1:8000/docs**
-
-> **Ghi chú đa nền tảng**: Trên Windows Python 3.12, `tesserocr` dùng wheel dựng sẵn làm OCR tầng 1 kết hợp `rapidocr-onnxruntime` tầng 2. Trên macOS/Linux (hoặc Python phiên bản khác), `requirements.txt` tự bỏ qua `tesserocr` để không cần cài thư viện C hệ thống và dùng trực tiếp `rapidocr-onnxruntime`.
-
-### Tùy chọn: Kết nối Supabase dùng chung & Gemini
-1. Tạo `.env` ở gốc từ mẫu và điền `DATABASE_URL` / `GEMINI_API_KEY`:
-   ```powershell
-   Copy-Item .env.example .env
-   ```
-2. (Tùy chọn) Tải trước model `intfloat/multilingual-e5-small` vào cache cục bộ (tự fallback sang mirror kèm kiểm tra SHA-256 nếu HuggingFace giới hạn tốc độ):
-   ```powershell
-   Set-Location ai; .\.venv\Scripts\python.exe -m app.embeddings
-   ```
-3. (Tùy chọn) Đồng bộ dữ liệu quỹ chính thống từ `ai/data/curated/campaigns.json` vào Supabase (`ON CONFLICT DO NOTHING`):
-   ```powershell
-   .\ai\.venv\Scripts\python.exe ai\scripts\seed_supabase.py
-   ```
-
----
-
-## 5. Kiểm thử & Chất lượng mã (Dev)
-
+### Kiểm thử từng phần
 ```powershell
+# AI Worker (lint + unittest + pytest)
 Set-Location ai
 .\.venv\Scripts\python.exe -m pip install -r ..\requirements-dev.txt
-.\.venv\Scripts\python.exe -m ruff check app tests scripts run.py
+.\.venv\Scripts\python.exe -m ruff check app tests scripts run.py ..\app.py
 .\.venv\Scripts\python.exe -m unittest discover -s tests -v
 .\.venv\Scripts\python.exe -m pytest -q
+
+# Backend Java (JDK 25)
+Set-Location ..\backend
+.\mvnw.cmd test
+
+# Frontend TypeScript
+Set-Location ..\frontend
+npm run typecheck
 ```
-*(Có thể chạy `pytest` trực tiếp từ thư mục gốc: `.\ai\.venv\Scripts\python.exe -m pytest -q ai/tests`.)*
 
 ---
 
-## 6. Tài liệu tham chiếu quan trọng
+## 5. Tài liệu tham chiếu quan trọng
 - [CONTRACT.md](CONTRACT.md) — Hợp đồng dữ liệu, HTTP API, enum trạng thái và kết nối Supabase PostgreSQL
 - [AGENTS.md](AGENTS.md) — Quy ước quyền ghi, phối hợp nhóm và kỷ luật commit
 - [ai/README.md](ai/README.md) — Chi tiết kỹ thuật nội bộ của AI Worker
