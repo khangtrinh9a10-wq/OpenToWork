@@ -1,0 +1,66 @@
+# DonateGuard VN — Backend Requirements & Dependencies
+# Nguồn chuẩn để Maven tự cài đặt: backend/pom.xml
+
+================================================================================
+1. MÔI TRƯỜNG & CÔNG CỤ BUILD (RUNTIME / TOOLCHAIN)
+================================================================================
+- JDK: Java 25+ (pom.xml: <java.version>25</java.version>; đã build & test trên JDK 26.0.2.1)
+- Build Tool: Apache Maven 3.10.3 (tự động tải qua Maven Wrapper 3.3.4: ./mvnw hoặc .\mvnw.cmd)
+- Database (Production/Dev): Supabase PostgreSQL 17 (Supavisor Session Pooler IPv4, cổng 5432, ?prepareThreshold=0)
+- Dịch vụ liên kết (tùy chọn khi test /api/v1/scans/verify): Python AI Worker tại AI_WORKER_BASE_URL (mặc định http://127.0.0.1:8000)
+
+================================================================================
+2. PARENT FRAMEWORK
+================================================================================
+- org.springframework.boot:spring-boot-starter-parent:4.2.0
+  ├── Spring Framework: 7.1.0
+  ├── Apache Tomcat: 11.0.27
+  ├── Hibernate ORM: 7.4.15.Final
+  ├── HikariCP: 7.1.0
+  └── Jackson 3 (tools.jackson): 3.1.8 (annotations 2.21.8)
+
+================================================================================
+3. DEPENDENCIES TRỰC TIẾP TRONG pom.xml (COMPILE / RUNTIME)
+================================================================================
+- org.springframework.boot:spring-boot-starter-webmvc:4.2.0
+  -> Spring MVC, Tomcat nhúng, RestClient, multipart/form-data, Jackson 3 JSON (SNAKE_CASE)
+- org.springframework.boot:spring-boot-starter-data-jpa:4.2.0
+  -> Spring Data JPA, Hibernate ORM 7.4.15.Final, HikariCP 7.1.0, JPA Auditing, JSONB mapping
+- org.springframework.boot:spring-boot-starter-validation:4.2.0
+  -> Jakarta Bean Validation (@NotBlank, @Size, @Valid)
+- org.springframework.boot:spring-boot-starter-actuator:4.2.0
+  -> Endpoint /actuator/health cho healthcheck / keep-alive
+- org.postgresql:postgresql:42.7.14 (scope: runtime)
+  -> JDBC Driver kết nối PostgreSQL / Supabase Session Pooler
+- org.projectlombok:lombok:1.18.48 (optional: true, annotation processor)
+  -> Sinh getter/setter/builder/constructor/Slf4j lúc compile
+
+================================================================================
+4. DEPENDENCIES KIỂM THỬ (SCOPE: TEST — CHẠY OFFLINE, KHÔNG CHẠM DB THẬT)
+================================================================================
+- com.h2database:h2:2.5.252 (scope: test)
+  -> Database in-memory (MODE=PostgreSQL) cho integration test
+- org.springframework.boot:spring-boot-starter-webmvc-test:4.2.0 (scope: test)
+  -> MockMvc, @AutoConfigureMockMvc, JUnit Jupiter 6.1.3, Mockito 5.24.0
+- org.springframework.boot:spring-boot-starter-data-jpa-test:4.2.0 (scope: test)
+- org.springframework.boot:spring-boot-starter-validation-test:4.2.0 (scope: test)
+- org.springframework.boot:spring-boot-starter-actuator-test:4.2.0 (scope: test)
+- net.bytebuddy:byte-buddy-agent:1.18.17 (transitive test agent cho Mockito trên JDK 25+)
+
+================================================================================
+5. MAVEN BUILD PLUGINS
+================================================================================
+- org.springframework.boot:spring-boot-maven-plugin:4.2.0
+- org.apache.maven.plugins:maven-compiler-plugin:3.16.0 (annotationProcessorPaths: lombok)
+- org.apache.maven.plugins:maven-surefire-plugin:3.6.1 (-javaagent:byte-buddy-agent)
+
+================================================================================
+6. BIẾN MÔI TRƯỜNG BẮT BUỘC (.env — KHÔNG COMMIT)
+================================================================================
+- SUPABASE_DB_URL       : jdbc:postgresql://<pooler-host>:5432/postgres?prepareThreshold=0
+- SUPABASE_DB_USER      : postgres.<project_ref>
+- SUPABASE_DB_PASSWORD  : <db_password>
+- AI_WORKER_BASE_URL    : http://127.0.0.1:8000 (hoặc URL nội bộ trên Railway)
+- CORS_ALLOWED_ORIGINS  : http://localhost:3000,https://donateguard-vn.vercel.app
+- IP_HASH_SALT          : <chuỗi ngẫu nhiên >= 32 ký tự cho SHA-256 hash IP>
+- PORT                  : 8080 (mặc định nếu không đặt)
