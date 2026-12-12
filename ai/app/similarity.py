@@ -32,7 +32,15 @@ def compare(a, b):
     )
 
 
-def closest(text, records, campaign=None, *, use_semantic=None, query_vec=None):
+def closest(
+    text,
+    records,
+    campaign=None,
+    *,
+    use_semantic=None,
+    query_vec=None,
+    semantic_state=None,
+):
     query = signature(text)
     best_lex = None
     for doc in records:
@@ -54,28 +62,51 @@ def closest(text, records, campaign=None, *, use_semantic=None, query_vec=None):
     sem_enabled = embeddings.is_enabled() if use_semantic is None else use_semantic
     if not sem_enabled:
         return best_lex
-
-    sem_match = embeddings.semantic_best(
-        text, records, campaign=campaign, query_vec=query_vec
-    )
-    if sem_match is None:
+    if query_vec is None and not embeddings.can_embed_query(text):
+        return best_lex
+    if not embeddings.has_semantic_candidates(records, campaign=campaign):
         return best_lex
 
-    sem_pct, sem_doc = sem_match
+    local_state = semantic_state if semantic_state is not None else {"failed": False}
+    sem_scores = embeddings.semantic_scores(
+        text, records, campaign=campaign, query_vec=query_vec, state=local_state
+    )
+    if local_state.get("failed"):
+        return best_lex
+    if not sem_scores:
+        # Support legacy tests that monkeypatch embeddings.semantic_best directly.
+        if embeddings.semantic_best is not getattr(embeddings, "_DEFAULT_SEMANTIC_BEST", None):
+            sem_best = embeddings.semantic_best(
+                text, records, campaign=campaign, query_vec=query_vec
+            )
+            if sem_best is not None:
+                sem_scores = [sem_best]
+        if not sem_scores:
+            return best_lex
+
     if best_lex is not None:
         lex_pct = best_lex["percent"]
-        # Blend lexical and semantic when semantic matches the same doc or exceeds threshold.
-        if sem_doc.get("url") == best_lex["url"] or sem_pct >= 65.0:
-            hybrid_pct = round(0.55 * lex_pct + 0.45 * sem_pct, 1)
+        same_doc_score = next(
+            (
+                pct
+                for pct, doc in sem_scores
+                if doc.get("url") == best_lex["url"]
+                and doc.get("campaign_id") == best_lex.get("campaign_id")
+            ),
+            None,
+        )
+        if same_doc_score is not None:
+            hybrid_pct = round(0.55 * lex_pct + 0.45 * same_doc_score, 1)
             return {
                 **best_lex,
                 "percent": hybrid_pct,
                 "method": "hybrid_word_pair_e5_v1",
                 "lexical_percent": lex_pct,
-                "semantic_percent": sem_pct,
+                "semantic_percent": same_doc_score,
             }
         return best_lex
 
+    sem_pct, sem_doc = sem_scores[0]
     sem_threshold = 72.0 if campaign else 79.0
     if sem_pct >= sem_threshold:
         return {

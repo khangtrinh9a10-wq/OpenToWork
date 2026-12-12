@@ -19,13 +19,14 @@ import socket
 import subprocess
 import sys
 import tarfile
+import tempfile
 import threading
 import time
 import urllib.error
 import urllib.request
 import zipfile
 from pathlib import Path
-from urllib.parse import unquote, urlsplit
+from urllib.parse import parse_qsl, unquote, urlencode, urlsplit
 
 ROOT = Path(__file__).resolve().parent
 AI_DIR = ROOT / "ai"
@@ -67,48 +68,198 @@ def _runtime_cache_dir() -> Path:
     return base / "donateguard" / "runtimes"
 
 
+_SECRET_ENV_KEYS = frozenset(
+    {
+        "DATABASE_URL",
+        "SUPABASE_DB_URL",
+        "SUPABASE_DB_USER",
+        "SUPABASE_DB_PASSWORD",
+        "IP_HASH_SALT",
+        "GEMINI_API_KEY",
+    }
+)
+_AI_ENV_KEYS = frozenset(
+    {
+        "DATABASE_URL",
+        "GEMINI_API_KEY",
+        "GEMINI_MODEL",
+        "DG_DEVICE",
+        "DG_OCR_DEVICE",
+        "DG_EMBEDDING_DEVICE",
+        "DG_OCR_CONCURRENCY",
+        "DG_OCR_BATCH_SIZE",
+        "DG_OCR_ARENA_STRATEGY",
+        "DG_STRICT_OCR_STARTUP",
+        "DG_DISABLE_EMBEDDINGS",
+        "DG_OFFLINE",
+        "DG_TEST_IMAGE",
+        "HF_HOME",
+        "HF_HUB_OFFLINE",
+        "TRANSFORMERS_OFFLINE",
+        "AI_HOST",
+        "AI_PORT",
+    }
+)
+_BACKEND_ENV_KEYS = frozenset(
+    {
+        "PORT",
+        "SUPABASE_DB_URL",
+        "SUPABASE_DB_USER",
+        "SUPABASE_DB_PASSWORD",
+        "AI_WORKER_BASE_URL",
+        "CORS_ALLOWED_ORIGINS",
+        "IP_HASH_SALT",
+        "JAVA_HOME",
+        "MAVEN_OPTS",
+    }
+)
+_FRONTEND_ENV_KEYS = frozenset(
+    {
+        "PORT",
+        "NEXT_PUBLIC_API_BASE_URL",
+        "VITE_API_URL",
+        "INTERNAL_API_BASE_URL",
+        "NEXT_TELEMETRY_DISABLED",
+    }
+)
+
+
+def _is_placeholder(value: str) -> bool:
+    v = value.strip()
+    if not v:
+        return True
+    return bool(re.search(r"<[A-Za-z0-9_.-]+>", v))
+
+
+def _parse_dotenv_line(raw_line: str) -> tuple[str, str] | None:
+    line = raw_line.strip()
+    if not line or line.startswith("#") or "=" not in line:
+        return None
+    if line.startswith("export "):
+        line = line[7:].strip()
+    key, raw_val = line.split("=", 1)
+    key = key.strip()
+    if not key:
+        return None
+    val = raw_val.strip()
+    if val and val[0] in ('"', "'"):
+        quote = val[0]
+        chars: list[str] = []
+        escaped = False
+        closed = False
+        for ch in val[1:]:
+            if escaped:
+                chars.append(ch)
+                escaped = False
+            elif ch == "\\" and quote == '"':
+                escaped = True
+            elif ch == quote:
+                closed = True
+                break
+            else:
+                chars.append(ch)
+        if closed:
+            val = "".join(chars)
+        else:
+            val = val.strip(quote)
+    else:
+        for idx, ch in enumerate(val):
+            if ch == "#" and (idx == 0 or val[idx - 1].isspace()):
+                val = val[:idx].rstrip()
+                break
+    return key, val
+
+
+def _derive_jdbc_url(db_url: str) -> tuple[str, str, str] | None:
+    parts = urlsplit(db_url)
+    if not parts.hostname:
+        return None
+    port = parts.port or 5432
+    path = parts.path or "/postgres"
+    query_items = dict(parse_qsl(parts.query, keep_blank_values=True))
+    query_items.setdefault("prepareThreshold", "0")
+    query_str = urlencode(query_items)
+    jdbc_url = f"jdbc:postgresql://{parts.hostname}:{port}{path}?{query_str}"
+    user = unquote(parts.username) if parts.username else ""
+    password = unquote(parts.password) if parts.password else ""
+    return jdbc_url, user, password
+
+
 def load_root_env() -> dict[str, str]:
-    """Load root .env into child env, preserving pre-set OS env vars and special characters."""
+    """Load root .env into launcher env, preserving OS env vars and deriving JDBC settings."""
     env = dict(os.environ)
     env_file = ROOT / ".env"
     if env_file.exists():
         for raw_line in env_file.read_text(encoding="utf-8-sig").splitlines():
-            line = raw_line.strip()
-            if not line or line.startswith("#") or "=" not in line:
+            parsed = _parse_dotenv_line(raw_line)
+            if not parsed:
                 continue
-            if line.startswith("export "):
-                line = line[7:].strip()
-            key, value = line.split("=", 1)
-            key = key.strip()
-            val = value.strip()
-            if len(val) >= 2 and val[0] == val[-1] and val[0] in ('"', "'"):
-                val = val[1:-1]
-            if key and key not in os.environ:
+            key, val = parsed
+            if key not in os.environ:
                 env[key] = val
 
     db_url = env.get("DATABASE_URL", "").strip()
-    if db_url:
-        parts = urlsplit(db_url)
-        if not env.get("SUPABASE_DB_URL", "").strip() and parts.hostname:
-            port = parts.port or 5432
-            path = parts.path or "/postgres"
-            env["SUPABASE_DB_URL"] = (
-                f"jdbc:postgresql://{parts.hostname}:{port}{path}?prepareThreshold=0"
-            )
-        if not env.get("SUPABASE_DB_USER", "").strip() and parts.username:
-            env["SUPABASE_DB_USER"] = unquote(parts.username)
-        if not env.get("SUPABASE_DB_PASSWORD", "").strip() and parts.password:
-            env["SUPABASE_DB_PASSWORD"] = unquote(parts.password)
+    if db_url and not _is_placeholder(db_url):
+        derived = _derive_jdbc_url(db_url)
+        if derived:
+            jdbc_url, db_user, db_pass = derived
+            cur_url = env.get("SUPABASE_DB_URL", "")
+            cur_user = env.get("SUPABASE_DB_USER", "")
+            cur_pass = env.get("SUPABASE_DB_PASSWORD", "")
+            if _is_placeholder(cur_url) or (
+                "aws-1-ap-northeast-1.pooler.supabase.com" in cur_url
+                and _is_placeholder(cur_user)
+            ):
+                env["SUPABASE_DB_URL"] = jdbc_url
+            if _is_placeholder(cur_user) and db_user:
+                env["SUPABASE_DB_USER"] = db_user
+            if _is_placeholder(cur_pass) and db_pass:
+                env["SUPABASE_DB_PASSWORD"] = db_pass
 
     env.setdefault("AI_WORKER_BASE_URL", "http://127.0.0.1:8000")
     env.setdefault("NEXT_PUBLIC_API_BASE_URL", "http://localhost:8080")
     env.setdefault("INTERNAL_API_BASE_URL", "http://127.0.0.1:8080")
     env.setdefault("CORS_ALLOWED_ORIGINS", "http://localhost:3000,http://127.0.0.1:3000")
     env.setdefault("DG_DEVICE", "auto")
-    env.setdefault("DG_OCR_DEVICE", env["DG_DEVICE"])
+    if not env.get("DG_OCR_DEVICE", "").strip():
+        env["DG_OCR_DEVICE"] = env["DG_DEVICE"]
     env.setdefault("DG_EMBEDDING_DEVICE", "cpu")
     env.setdefault("DG_OCR_BATCH_SIZE", "4")
     return env
+
+
+def _base_system_env(base_env: dict[str, str]) -> dict[str, str]:
+    """Keep OS/runtime variables while stripping DonateGuard application secrets."""
+    return {k: v for k, v in base_env.items() if k not in _SECRET_ENV_KEYS}
+
+
+def _frontend_service_env(base_env: dict[str, str]) -> dict[str, str]:
+    fe_env = _base_system_env(base_env)
+    for k in _FRONTEND_ENV_KEYS:
+        if k in base_env:
+            fe_env[k] = base_env[k]
+    return fe_env
+
+
+def _backend_service_env(base_env: dict[str, str], jdk_home: Path) -> dict[str, str]:
+    be_env = _base_system_env(base_env)
+    for k in _BACKEND_ENV_KEYS:
+        if k in base_env:
+            be_env[k] = base_env[k]
+    be_env["JAVA_HOME"] = str(jdk_home)
+    be_env["PATH"] = f"{jdk_home / 'bin'}{os.pathsep}{base_env.get('PATH', '')}"
+    return be_env
+
+
+def _ai_service_env(base_env: dict[str, str], venv_dir: Path) -> dict[str, str]:
+    ai_env = _base_system_env(base_env)
+    for k in _AI_ENV_KEYS:
+        if k in base_env:
+            ai_env[k] = base_env[k]
+    ai_env["VIRTUAL_ENV"] = str(venv_dir)
+    ai_env["PATH"] = f"{_venv_bin_dir(venv_dir)}{os.pathsep}{base_env.get('PATH', '')}"
+    ai_env.pop("PYTHONHOME", None)
+    return ai_env
 
 
 def _requested_device(env: dict[str, str]) -> str:
@@ -208,9 +359,12 @@ mismatches = [
 ort_cpu = installed.get('onnxruntime')
 ort_gpu = installed.get('onnxruntime-gpu')
 imp_err = None
+ort_provs = []
 try:
-    for m in ('fastapi', 'uvicorn', 'zxingcpp', 'rapidocr', 'PIL', 'psycopg'):
-        importlib.import_module(m)
+    for m in ('fastapi', 'uvicorn', 'zxingcpp', 'rapidocr', 'PIL', 'psycopg', 'onnxruntime'):
+        mod = importlib.import_module(m)
+        if m == 'onnxruntime':
+            ort_provs = list(mod.get_available_providers())
 except Exception as exc:
     imp_err = f'{type(exc).__name__}: {exc}'
 print(json.dumps({
@@ -218,6 +372,7 @@ print(json.dumps({
     'mismatches': mismatches,
     'ort_cpu': ort_cpu,
     'ort_gpu': ort_gpu,
+    'ort_providers': ort_provs,
     'import_error': imp_err,
 }))
 """
@@ -308,11 +463,46 @@ def _acquire_setup_lock(lock_path: Path, timeout_s: float = 300.0) -> None:
 
 
 def _worker_env(base_env: dict[str, str], venv_dir: Path) -> dict[str, str]:
-    worker_env = dict(base_env)
-    worker_env["VIRTUAL_ENV"] = str(venv_dir)
-    worker_env["PATH"] = f"{_venv_bin_dir(venv_dir)}{os.pathsep}{base_env.get('PATH', '')}"
-    worker_env.pop("PYTHONHOME", None)
-    return worker_env
+    return _ai_service_env(base_env, venv_dir)
+
+
+def _install_cuda_ort_safely(venv_py: Path, env: dict[str, str]) -> tuple[bool, str | None]:
+    """Download CUDA ORT wheels first so a transient failure never removes working CPU ORT."""
+    with tempfile.TemporaryDirectory() as wheel_dir:
+        dl = subprocess.run(
+            [str(venv_py), "-m", "pip", "download", "-d", wheel_dir, CUDA_ORT_SPEC],
+            check=False,
+            env=env,
+        )
+        if dl.returncode != 0:
+            return False, "Failed to download onnxruntime-gpu[cuda,cudnn]==1.26.0"
+        subprocess.run(
+            [str(venv_py), "-m", "pip", "uninstall", "-y", "onnxruntime"],
+            check=False,
+            env=env,
+        )
+        inst = subprocess.run(
+            [
+                str(venv_py),
+                "-m",
+                "pip",
+                "install",
+                "--no-index",
+                "--find-links",
+                wheel_dir,
+                CUDA_ORT_SPEC,
+            ],
+            check=False,
+            env=env,
+        )
+        if inst.returncode != 0:
+            subprocess.run(
+                [str(venv_py), "-m", "pip", "install", CPU_ORT_SPEC],
+                check=False,
+                env=env,
+            )
+            return False, "Failed to install downloaded onnxruntime-gpu wheels"
+    return True, None
 
 
 def ensure_ai_python(env: dict[str, str]) -> Path:
@@ -321,11 +511,12 @@ def ensure_ai_python(env: dict[str, str]) -> Path:
     state_file = ROOT_VENV / ".dg_env_state.json"
     lock_file = ROOT_VENV / ".dg_setup.lock"
     req_dev = _requested_device(env)
+    retry_cuda = env.get("DG_RETRY_CUDA", "").strip().lower() in {"1", "true", "yes"}
     manifest_hash = _manifest_sha256()
     py_mm = f"{sys.version_info[0]}.{sys.version_info[1]}"
     plat = f"{sys.platform}_{platform.machine().lower()}"
 
-    # Fast path when fingerprint matches and health probe passes without invoking pip
+    # Fast path when fingerprint, requested device, and health probe match without invoking pip
     if venv_py.exists() and state_file.exists():
         try:
             state = json.loads(state_file.read_text(encoding="utf-8"))
@@ -337,7 +528,18 @@ def ensure_ai_python(env: dict[str, str]) -> Path:
             and state.get("platform") == plat
             and state.get("verified") is True
         )
-        if same_manifest:
+        state_req = state.get("requested_device")
+        same_device_intent = (
+            state_req == req_dev
+            or (state_req is None and req_dev == "cpu" and state.get("mode") == "cpu")
+            or (state_req is None and req_dev == "auto" and state.get("mode") == "gpu-cu12")
+        )
+        cuda_already_failed = (
+            req_dev == "auto"
+            and state.get("cuda_failed_manifest") == manifest_hash
+            and not retry_cuda
+        )
+        if same_manifest and (same_device_intent or cuda_already_failed):
             health = _inspect_venv_health(venv_py, env)
             if health.get("ok"):
                 if req_dev == "cuda" and not health.get("ort_gpu"):
@@ -363,48 +565,67 @@ def ensure_ai_python(env: dict[str, str]) -> Path:
             )
             health = _inspect_venv_health(venv_py, env)
 
-        # Ensure only one ONNX Runtime distribution is installed
-        if health.get("both_ort"):
-            subprocess.run(
-                [str(venv_py), "-m", "pip", "uninstall", "-y", "onnxruntime", "onnxruntime-gpu"],
-                check=False,
-                env=env,
-            )
-            subprocess.run(
-                [str(venv_py), "-m", "pip", "install", CPU_ORT_SPEC],
-                check=True,
-                env=env,
-            )
-            health = _inspect_venv_health(venv_py, env)
-
         fallback_reason: str | None = None
         active_mode = "gpu-cu12" if health.get("ort_gpu") else "cpu"
+        cuda_failed_manifest: str | None = None
+        gpu = _probe_nvidia_gpu() if req_dev != "cpu" else {"present": False, "compatible": False}
+        want_cuda = req_dev == "cuda" or (req_dev == "auto" and bool(gpu.get("compatible")))
+
+        # Ensure only one ONNX Runtime distribution occupies the namespace
+        if health.get("both_ort"):
+            if want_cuda:
+                subprocess.run(
+                    [str(venv_py), "-m", "pip", "uninstall", "-y", "onnxruntime"],
+                    check=False,
+                    env=env,
+                )
+                subprocess.run(
+                    [
+                        str(venv_py),
+                        "-m",
+                        "pip",
+                        "install",
+                        "--force-reinstall",
+                        "--no-deps",
+                        "onnxruntime-gpu==1.26.0",
+                    ],
+                    check=False,
+                    env=env,
+                )
+            else:
+                subprocess.run(
+                    [str(venv_py), "-m", "pip", "uninstall", "-y", "onnxruntime-gpu"],
+                    check=False,
+                    env=env,
+                )
+                subprocess.run(
+                    [
+                        str(venv_py),
+                        "-m",
+                        "pip",
+                        "install",
+                        "--force-reinstall",
+                        "--no-deps",
+                        CPU_ORT_SPEC,
+                    ],
+                    check=True,
+                    env=env,
+                )
+            health = _inspect_venv_health(venv_py, env)
 
         if req_dev == "cpu":
-            # Never download CUDA on CPU mode; only repair missing ORT if needed
             if not (health.get("ort_cpu") or health.get("ort_gpu")):
                 subprocess.run(
                     [str(venv_py), "-m", "pip", "install", CPU_ORT_SPEC], check=True, env=env
                 )
             active_mode = "cpu"
         else:
-            gpu = _probe_nvidia_gpu()
-            want_cuda = req_dev == "cuda" or bool(gpu.get("compatible"))
             if want_cuda:
                 if not health.get("ort_gpu"):
                     print("[APP] Configuring onnxruntime-gpu (CUDA 12 / cuDNN 9) ...", flush=True)
-                    subprocess.run(
-                        [str(venv_py), "-m", "pip", "uninstall", "-y", "onnxruntime"],
-                        check=False,
-                        env=env,
-                    )
-                    cuda_install = subprocess.run(
-                        [str(venv_py), "-m", "pip", "install", CUDA_ORT_SPEC],
-                        check=False,
-                        env=env,
-                    )
-                    if cuda_install.returncode != 0:
-                        fallback_reason = "Failed to install onnxruntime-gpu[cuda,cudnn]==1.26.0"
+                    ok_dl, dl_err = _install_cuda_ort_safely(venv_py, env)
+                    if not ok_dl:
+                        fallback_reason = dl_err
                 if fallback_reason is None:
                     pip_ok, pip_msg = _run_pip_check(venv_py, env)
                     if not pip_ok:
@@ -423,16 +644,19 @@ def ensure_ai_python(env: dict[str, str]) -> Path:
                         f"[APP] CUDA unavailable ({fallback_reason}); falling back to CPU ONNX Runtime.",
                         flush=True,
                     )
-                    subprocess.run(
-                        [str(venv_py), "-m", "pip", "uninstall", "-y", "onnxruntime-gpu"],
-                        check=False,
-                        env=env,
-                    )
-                    subprocess.run(
-                        [str(venv_py), "-m", "pip", "install", CPU_ORT_SPEC],
-                        check=True,
-                        env=env,
-                    )
+                    cuda_failed_manifest = manifest_hash
+                    health_now = _inspect_venv_health(venv_py, env)
+                    if health_now.get("ort_gpu") or not health_now.get("ort_cpu"):
+                        subprocess.run(
+                            [str(venv_py), "-m", "pip", "uninstall", "-y", "onnxruntime-gpu"],
+                            check=False,
+                            env=env,
+                        )
+                        subprocess.run(
+                            [str(venv_py), "-m", "pip", "install", CPU_ORT_SPEC],
+                            check=True,
+                            env=env,
+                        )
                     active_mode = "cpu"
             else:
                 active_mode = "cpu"
@@ -449,8 +673,10 @@ def ensure_ai_python(env: dict[str, str]) -> Path:
                     "manifest_sha256": manifest_hash,
                     "python_mm": py_mm,
                     "platform": plat,
+                    "requested_device": req_dev,
                     "mode": active_mode,
                     "fallback_reason": fallback_reason,
+                    "cuda_failed_manifest": cuda_failed_manifest,
                     "verified": True,
                 },
                 indent=2,
@@ -479,7 +705,7 @@ def _java_major(java_exe: Path) -> int | None:
 
 
 def _safe_extract_archive(archive_path: Path, dest_dir: Path) -> None:
-    """Extract ZIP/TAR archive while rejecting absolute paths, symlinks, and path traversal."""
+    """Extract ZIP/TAR archive safely, allowing only intra-root relative symlinks (e.g. Node bin/npm)."""
     dest_resolved = dest_dir.resolve()
     dest_dir.mkdir(parents=True, exist_ok=True)
 
@@ -495,13 +721,42 @@ def _safe_extract_archive(archive_path: Path, dest_dir: Path) -> None:
             zf.extractall(dest_dir)
     else:
         with tarfile.open(archive_path, "r:*") as tf:
-            for member in tf.getmembers():
-                if member.issym() or member.islnk():
-                    raise ValueError(f"Blocked link entry in tar: {member.name}")
+            members = tf.getmembers()
+            deferred_links: list[tarfile.TarInfo] = []
+            for member in members:
+                if member.name.startswith("/") or member.name.startswith("\\"):
+                    raise ValueError(f"Blocked absolute tar path: {member.name}")
                 target = (dest_dir / member.name).resolve()
                 if not target.is_relative_to(dest_resolved):
                     raise ValueError(f"Blocked unsafe tar path: {member.name}")
-            tf.extractall(dest_dir)
+                if member.issym() or member.islnk():
+                    link_raw = member.linkname
+                    if not link_raw or link_raw.startswith(("/", "\\")):
+                        raise ValueError(f"Blocked absolute tar link: {member.name} -> {link_raw}")
+                    if member.issym():
+                        link_target = (target.parent / link_raw).resolve()
+                    else:
+                        link_target = (dest_dir / link_raw).resolve()
+                    if not link_target.is_relative_to(dest_resolved):
+                        raise ValueError(
+                            f"Blocked escaping tar link: {member.name} -> {link_raw}"
+                        )
+                    deferred_links.append(member)
+                elif not (member.isreg() or member.isdir()):
+                    raise ValueError(f"Blocked special tar entry: {member.name}")
+
+            for member in members:
+                if member.issym() or member.islnk():
+                    continue
+                tf.extract(member, dest_dir, filter="data")
+
+            for link_member in deferred_links:
+                try:
+                    tf.extract(link_member, dest_dir, filter="fully_trusted")
+                except OSError:
+                    # Windows without symlink privilege uses npm-cli.js fallback cleanly.
+                    if not IS_WIN:
+                        raise
 
 
 def _download_verified(url: str, dest: Path, expected_sha256: str) -> Path:
@@ -534,8 +789,7 @@ def _bootstrap_jdk25() -> Path | None:
     exe_name = "java.exe" if IS_WIN else "java"
     for existing in cache_root.glob("**/bin/" + exe_name):
         if (_java_major(existing) or 0) >= 25:
-            home = existing.parent.parent
-            return home.parent if (IS_WIN is False and sys.platform == "darwin" and (home / "bin" / exe_name).exists()) else home
+            return existing.parent.parent
 
     os_name = "windows" if IS_WIN else ("mac" if sys.platform == "darwin" else "linux")
     mach = platform.machine().lower()
@@ -670,15 +924,24 @@ def find_node_dir(env: dict[str, str], *, allow_bootstrap: bool = False) -> Path
     return None
 
 
-def ensure_frontend_deps(env: dict[str, str]) -> tuple[str, dict[str, str]]:
+def ensure_frontend_deps(env: dict[str, str]) -> tuple[list[str], dict[str, str]]:
     node_dir = find_node_dir(env, allow_bootstrap=True)
-    fe_env = dict(env)
+    fe_env = _frontend_service_env(env)
     if node_dir:
-        fe_env["PATH"] = f"{node_dir}{os.pathsep}{env.get('PATH', '')}"
+        fe_env["PATH"] = f"{node_dir}{os.pathsep}{fe_env.get('PATH', '')}"
     npm_cmd = shutil.which("npm.cmd" if IS_WIN else "npm", path=fe_env.get("PATH")) or shutil.which(
         "npm", path=fe_env.get("PATH")
     )
-    if not npm_cmd:
+    if npm_cmd:
+        npm_prefix = [npm_cmd]
+    elif node_dir:
+        node_exe = node_dir / ("node.exe" if IS_WIN else "node")
+        npm_cli = node_dir.parent / "lib" / "node_modules" / "npm" / "bin" / "npm-cli.js"
+        if node_exe.exists() and npm_cli.exists():
+            npm_prefix = [str(node_exe), str(npm_cli)]
+        else:
+            raise RuntimeError("Node.js >= 20 / npm not found and portable bootstrap failed.")
+    else:
         raise RuntimeError("Node.js >= 20 / npm not found and portable bootstrap failed.")
 
     lock_path = FRONTEND_DIR / "package-lock.json"
@@ -687,12 +950,12 @@ def ensure_frontend_deps(env: dict[str, str]) -> tuple[str, dict[str, str]]:
     current_marker = marker.read_text(encoding="utf-8").strip() if marker.exists() else ""
 
     if not (FRONTEND_DIR / "node_modules").exists() or (lock_sha and current_marker != lock_sha):
-        cmd = [npm_cmd, "ci"] if lock_path.exists() else [npm_cmd, "install"]
+        cmd = [*npm_prefix, "ci" if lock_path.exists() else "install"]
         print(f"[APP] Running {' '.join(cmd)} in frontend/ ...", flush=True)
         subprocess.run(cmd, cwd=str(FRONTEND_DIR), check=True, env=fe_env)
         if lock_sha and (FRONTEND_DIR / "node_modules").exists():
             marker.write_text(lock_sha, encoding="utf-8")
-    return npm_cmd, fe_env
+    return npm_prefix, fe_env
 
 
 def _port_in_use(host: str, port: int) -> bool:
@@ -769,20 +1032,59 @@ def stop_service(name: str, proc: subprocess.Popen | None) -> None:
         proc.kill()
 
 
-def wait_http(name: str, url: str, timeout_s: int, proc: subprocess.Popen) -> None:
+def _validate_ai_ready(status: int, body: bytes) -> bool:
+    if status == 503:
+        raise RuntimeError(f"AI Worker reported degraded readiness: {body.decode('utf-8', 'replace')}")
+    if status != 200:
+        return False
+    data = json.loads(body.decode("utf-8"))
+    if data.get("status") != "ready" or not (data.get("ocr") or {}).get("ready"):
+        raise RuntimeError(f"AI Worker readiness check failed: {data}")
+    return True
+
+
+def _validate_backend_health(status: int, body: bytes) -> bool:
+    if status != 200:
+        return False
+    data = json.loads(body.decode("utf-8"))
+    return data.get("status") == "UP"
+
+
+def wait_http(
+    name: str,
+    url: str,
+    timeout_s: int,
+    proc: subprocess.Popen,
+    *,
+    validator=None,
+) -> None:
     deadline = time.monotonic() + timeout_s
     while time.monotonic() < deadline:
         if proc.poll() is not None:
             raise RuntimeError(f"{name} exited early with code {proc.returncode}")
         try:
             with urllib.request.urlopen(url, timeout=2.0) as resp:
-                if 200 <= resp.status < 400:
+                body = resp.read()
+                if validator is not None:
+                    if validator(resp.status, body):
+                        print(f"[APP] {name} ready at {url}", flush=True)
+                        return
+                elif 200 <= resp.status < 400:
                     print(f"[APP] {name} ready at {url}", flush=True)
                     return
-        except (urllib.error.URLError, OSError):
+        except urllib.error.HTTPError as exc:
+            if validator is not None and exc.code == 503:
+                body = exc.read()
+                validator(exc.code, body)
+        except (urllib.error.URLError, OSError, json.JSONDecodeError):
             pass
         time.sleep(0.75)
     raise TimeoutError(f"Timed out waiting for {name} at {url}")
+
+
+def _require(cond: bool, msg: str) -> None:
+    if not cond:
+        raise RuntimeError(msg)
 
 
 def _post_multipart(url: str, fields: dict[str, str], timeout: float = 20.0) -> tuple[int, dict]:
@@ -805,24 +1107,46 @@ def _post_multipart(url: str, fields: dict[str, str], timeout: float = 20.0) -> 
 
 
 def run_smoke(run_ai: bool, run_backend: bool, run_frontend: bool) -> None:
-    print("[SMOKE] Running full-stack E2E smoke checks ...", flush=True)
+    print("[SMOKE] Running E2E smoke checks ...", flush=True)
     if run_ai:
         with urllib.request.urlopen("http://127.0.0.1:8000/health", timeout=5.0) as r:
-            assert r.status == 200 and json.loads(r.read())["status"] == "ok"
+            health_body = json.loads(r.read().decode("utf-8"))
+            _require(
+                r.status == 200 and health_body.get("status") == "ok",
+                f"Unexpected /health payload: {health_body}",
+            )
         with urllib.request.urlopen("http://127.0.0.1:8000/ready", timeout=5.0) as r:
-            ready_body = json.loads(r.read())
-            assert r.status == 200 and ready_body["status"] == "ready", ready_body
-        print(f"[SMOKE] AI /health & /ready -> OK (device={ready_body['ocr']['active_device']})", flush=True)
+            ready_body = json.loads(r.read().decode("utf-8"))
+            _require(
+                r.status == 200 and ready_body.get("status") == "ready",
+                f"Unexpected /ready payload: {ready_body}",
+            )
+        ext_status, ext_body = _post_multipart(
+            "http://127.0.0.1:8000/v1/extract",
+            {"text": "Quy Hy vong - STK 73007300602 TPBank"},
+        )
+        _require(
+            ext_status == 200 and len(ext_body.get("text_stks") or []) >= 1,
+            f"Unexpected AI /v1/extract smoke response: {ext_body}",
+        )
+        print(
+            f"[SMOKE] AI /health, /ready & /v1/extract -> OK (device={ready_body['ocr']['active_device']})",
+            flush=True,
+        )
 
     if run_backend:
         with urllib.request.urlopen("http://127.0.0.1:8080/actuator/health", timeout=5.0) as r:
-            assert r.status == 200
+            be_health = json.loads(r.read().decode("utf-8"))
+            _require(
+                r.status == 200 and be_health.get("status") == "UP",
+                f"Unexpected backend /actuator/health: {be_health}",
+            )
         with urllib.request.urlopen("http://127.0.0.1:8080/api/v1/whitelists", timeout=10.0) as r:
             wl = json.loads(r.read().decode("utf-8"))
-            assert len(wl) >= 10, f"Expected >=10 whitelists, got {len(wl)}"
+            _require(len(wl) >= 10, f"Expected >=10 whitelists, got {len(wl)}")
         with urllib.request.urlopen("http://127.0.0.1:8080/api/v1/campaigns", timeout=10.0) as r:
             camps = json.loads(r.read().decode("utf-8"))
-            assert len(camps) >= 4, f"Expected >=4 campaigns, got {len(camps)}"
+            _require(len(camps) >= 4, f"Expected >=4 campaigns, got {len(camps)}")
         status, scan = _post_multipart(
             "http://127.0.0.1:8080/api/v1/scans/verify",
             {
@@ -830,7 +1154,10 @@ def run_smoke(run_ai: bool, run_backend: bool, run_frontend: bool) -> None:
                 "enable_ai": "false",
             },
         )
-        assert status == 200 and scan["risk_status"] == "VERIFIED_OFFICIAL", scan
+        _require(
+            status == 200 and scan.get("risk_status") == "VERIFIED_OFFICIAL",
+            f"Unexpected backend /verify result: {scan}",
+        )
         print(
             f"[SMOKE] Backend E2E -> whitelists={len(wl)}, campaigns={len(camps)}, "
             f"verify={scan['risk_status']}",
@@ -839,23 +1166,26 @@ def run_smoke(run_ai: bool, run_backend: bool, run_frontend: bool) -> None:
 
     if run_frontend:
         with urllib.request.urlopen("http://localhost:3000", timeout=10.0) as r:
-            assert r.status == 200
+            _require(r.status == 200, f"Frontend returned HTTP {r.status}")
         print("[SMOKE] Frontend http://localhost:3000 -> HTTP 200 OK", flush=True)
 
 
 def run_doctor(env: dict[str, str]) -> int:
-    """Print non-sensitive environment diagnostics and actual OCR/runtime status."""
+    """Print non-sensitive environment diagnostics and return non-zero on required failures."""
     venv_py = _venv_python(ROOT_VENV)
+    req_dev = _requested_device(env)
     legacy_ai_venv = (AI_DIR / ".venv").exists()
-    gpu = _probe_nvidia_gpu() if _requested_device(env) != "cpu" else {"present": False, "skipped": True}
+    gpu = _probe_nvidia_gpu() if req_dev != "cpu" else {"present": False, "skipped": True}
     jdk25 = find_jdk25(env, allow_bootstrap=False)
     node_dir = find_node_dir(env, allow_bootstrap=False)
 
     worker_ocr = None
     e5_device = "unknown"
     pip_check_ok = None
+    health = {"ok": False, "both_ort": False, "no_ort": True}
     if venv_py.exists():
         pip_check_ok, _ = _run_pip_check(venv_py, env)
+        health = _inspect_venv_health(venv_py, env)
         probe_env = _worker_env(env, ROOT_VENV)
         code = (
             "import json, sys; from app import embeddings, ocr; "
@@ -876,7 +1206,30 @@ def run_doctor(env: dict[str, str]) -> int:
             worker_ocr = parsed.get("ocr")
             e5_device = str(parsed.get("e5_target"))
 
+    ocr_ready = bool(worker_ocr and worker_ocr.get("ready"))
+    cuda_satisfied = req_dev != "cuda" or bool(
+        worker_ocr and worker_ocr.get("active_device") == "cuda"
+    )
+    required_checks = {
+        "root_venv_exists": venv_py.exists(),
+        "pip_check_ok": pip_check_ok is True,
+        "venv_imports_and_single_ort": bool(health.get("ok")) and not bool(health.get("both_ort")),
+        "ocr_ready": ocr_ready,
+        "requested_device_satisfied": cuda_satisfied,
+    }
+    full_stack_checks = {
+        "jdk25_ready": jdk25 is not None,
+        "node20_plus_ready": node_dir is not None,
+        "database_url_configured": not _is_placeholder(env.get("DATABASE_URL", "")),
+        "supabase_db_password_configured": not _is_placeholder(env.get("SUPABASE_DB_PASSWORD", "")),
+    }
+    optional_checks = {
+        "gemini_api_key_configured": not _is_placeholder(env.get("GEMINI_API_KEY", "")),
+    }
+    ok = all(required_checks.values())
+
     report = {
+        "ok": ok,
         "platform": f"{platform.system()} {platform.release()} ({platform.machine()})",
         "launcher_python": platform.python_version(),
         "root_venv_exists": ROOT_VENV.exists(),
@@ -896,13 +1249,18 @@ def run_doctor(env: dict[str, str]) -> int:
         "jdk25_ready": jdk25 is not None,
         "node20_plus_ready": node_dir is not None,
         "env_keys_configured": {
-            "DATABASE_URL": bool(env.get("DATABASE_URL", "").strip()),
-            "SUPABASE_DB_PASSWORD": bool(env.get("SUPABASE_DB_PASSWORD", "").strip()),
-            "GEMINI_API_KEY": bool(env.get("GEMINI_API_KEY", "").strip()),
+            "DATABASE_URL": full_stack_checks["database_url_configured"],
+            "SUPABASE_DB_PASSWORD": full_stack_checks["supabase_db_password_configured"],
+            "GEMINI_API_KEY": optional_checks["gemini_api_key_configured"],
+        },
+        "checks": {
+            "required": required_checks,
+            "full_stack": full_stack_checks,
+            "optional": optional_checks,
         },
     }
     print(json.dumps(report, ensure_ascii=False, indent=2))
-    return 0
+    return 0 if ok else 1
 
 
 def parse_args() -> argparse.Namespace:
@@ -948,7 +1306,13 @@ def main() -> int:
             worker_env = _worker_env(env, ROOT_VENV)
             p_ai = spawn_service("AI", [str(ai_py), str(AI_DIR / "run.py")], AI_DIR, worker_env)
             procs.append(("AI", p_ai))
-            wait_http("AI Worker", "http://127.0.0.1:8000/ready", 90, p_ai)
+            wait_http(
+                "AI Worker",
+                "http://127.0.0.1:8000/ready",
+                90,
+                p_ai,
+                validator=_validate_ai_ready,
+            )
 
         if run_backend:
             jdk25 = find_jdk25(env, allow_bootstrap=True)
@@ -956,19 +1320,23 @@ def main() -> int:
                 raise RuntimeError(
                     "JDK 25+ is required for backend/ and portable Temurin bootstrap failed."
                 )
-            backend_env = dict(env)
-            backend_env["JAVA_HOME"] = str(jdk25)
-            backend_env["PATH"] = f"{jdk25 / 'bin'}{os.pathsep}{env.get('PATH', '')}"
+            backend_env = _backend_service_env(env, jdk25)
             mvnw = BACKEND_DIR / ("mvnw.cmd" if IS_WIN else "mvnw")
             if not IS_WIN and mvnw.exists():
                 mvnw.chmod(mvnw.stat().st_mode | 0o111)
             p_be = spawn_service("BACKEND", [str(mvnw), "spring-boot:run"], BACKEND_DIR, backend_env)
             procs.append(("BACKEND", p_be))
-            wait_http("Backend API", "http://127.0.0.1:8080/actuator/health", 150, p_be)
+            wait_http(
+                "Backend API",
+                "http://127.0.0.1:8080/actuator/health",
+                150,
+                p_be,
+                validator=_validate_backend_health,
+            )
 
         if run_frontend:
-            npm_cmd, fe_env = ensure_frontend_deps(env)
-            p_fe = spawn_service("FRONTEND", [npm_cmd, "run", "dev"], FRONTEND_DIR, fe_env)
+            npm_prefix, fe_env = ensure_frontend_deps(env)
+            p_fe = spawn_service("FRONTEND", [*npm_prefix, "run", "dev"], FRONTEND_DIR, fe_env)
             procs.append(("FRONTEND", p_fe))
             wait_http("Frontend", "http://localhost:3000", 90, p_fe)
 

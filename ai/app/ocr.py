@@ -9,6 +9,7 @@ from __future__ import annotations
 import io
 import logging
 import os
+import re
 import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
@@ -16,7 +17,7 @@ from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageOps
 
-from .engine import ROOT, extract
+from .engine import LABEL, ROOT, extract, fold
 
 log = logging.getLogger(__name__)
 
@@ -40,7 +41,34 @@ try:
 except ImportError:  # pragma: no cover - fallback when rapidocr unavailable
     _OrtWrapErr = RuntimeError
 
-_INFER_ERRORS = (RuntimeError, _OrtWrapErr)
+
+def _collect_ort_errors() -> tuple[type[BaseException], ...]:
+    errs: list[type[BaseException]] = [RuntimeError, _OrtWrapErr]
+    try:
+        from onnxruntime.capi import onnxruntime_pybind11_state as capi
+
+        for name in (
+            "Fail",
+            "EPFail",
+            "RuntimeException",
+            "EngineError",
+            "InvalidArgument",
+            "InvalidGraph",
+            "InvalidProtobuf",
+            "NoSuchFile",
+            "NoModel",
+            "NotFound",
+            "NotImplemented",
+        ):
+            cls = getattr(capi, name, None)
+            if isinstance(cls, type) and issubclass(cls, BaseException):
+                errs.append(cls)
+    except ImportError:  # pragma: no cover - onnxruntime optional in degraded tests
+        pass
+    return tuple(dict.fromkeys(errs))
+
+
+_INFER_ERRORS = _collect_ort_errors()
 
 _STATE: dict[str, object] = {
     "ready": False,
@@ -306,8 +334,33 @@ def _probe_tesserocr() -> bool:
         return False
 
 
-def _get_rapidocr():
+def _set_rapidocr_state(
+    engine: object | None,
+    *,
+    ready: bool,
+    active_device: str,
+    batch_size: int,
+    providers: dict[str, list[str]] | None = None,
+    ep_opts: dict[str, dict[str, str]] | None = None,
+    fallback_reason: str | None = None,
+) -> None:
     global _RAPID_OCR
+    _RAPID_OCR = engine
+    limit = _configure_concurrency(active_device) if ready else 1
+    _STATE.update(
+        {
+            "ready": ready,
+            "active_device": active_device,
+            "batch_size": batch_size,
+            "concurrency": limit,
+            "providers": providers or {},
+            "cuda_ep_options": ep_opts or {},
+            "fallback_reason": fallback_reason,
+        }
+    )
+
+
+def _get_rapidocr():
     if _RAPID_OCR is not None:
         return _RAPID_OCR
     with _LOCK:
@@ -318,23 +371,30 @@ def _get_rapidocr():
         _STATE["tesserocr_available"] = _probe_tesserocr()
 
         if req == "cpu":
-            built = _build_rapidocr(use_cuda=False)
-            engine, providers, ep_opts = built[0], built[1], built[2]
-            batch_size = built[3] if len(built) > 3 else requested_batch_size()
-            _RAPID_OCR = engine
-            limit = _configure_concurrency("cpu")
-            _STATE.update(
-                {
-                    "ready": True,
-                    "active_device": "cpu",
-                    "batch_size": batch_size,
-                    "concurrency": limit,
-                    "providers": providers,
-                    "cuda_ep_options": ep_opts,
-                    "fallback_reason": None,
-                }
-            )
-            return _RAPID_OCR
+            try:
+                built = _build_rapidocr(use_cuda=False)
+                engine, providers, ep_opts = built[0], built[1], built[2]
+                batch_size = built[3] if len(built) > 3 else requested_batch_size()
+                _set_rapidocr_state(
+                    engine,
+                    ready=True,
+                    active_device="cpu",
+                    batch_size=batch_size,
+                    providers=providers,
+                    ep_opts=ep_opts,
+                )
+                return _RAPID_OCR
+            except (*_INFER_ERRORS, OSError, ImportError, ValueError) as exc:
+                reason = _sanitize_reason(exc)
+                log.warning("RapidOCR CPU initialization failed (%s).", reason)
+                _set_rapidocr_state(
+                    None,
+                    ready=False,
+                    active_device="unavailable",
+                    batch_size=requested_batch_size(),
+                    fallback_reason=reason,
+                )
+                return None
 
         cuda_err: BaseException | None = None
         try:
@@ -345,47 +405,56 @@ def _get_rapidocr():
             built = _build_rapidocr(use_cuda=True)
             engine, providers, ep_opts = built[0], built[1], built[2]
             batch_size = built[3] if len(built) > 3 else requested_batch_size()
-            _RAPID_OCR = engine
-            limit = _configure_concurrency("cuda")
-            _STATE.update(
-                {
-                    "ready": True,
-                    "active_device": "cuda",
-                    "batch_size": batch_size,
-                    "concurrency": limit,
-                    "providers": providers,
-                    "cuda_ep_options": ep_opts,
-                    "fallback_reason": None,
-                }
+            _set_rapidocr_state(
+                engine,
+                ready=True,
+                active_device="cuda",
+                batch_size=batch_size,
+                providers=providers,
+                ep_opts=ep_opts,
             )
             return _RAPID_OCR
-        except (RuntimeError, OSError, ImportError, ValueError) as exc:
+        except (*_INFER_ERRORS, OSError, ImportError, ValueError) as exc:
             cuda_err = exc
 
         if req == "cuda":
             reason = _sanitize_reason(cuda_err) if cuda_err else "CUDA initialization failed"
-            _STATE.update({"ready": False, "active_device": "error", "fallback_reason": reason})
+            _set_rapidocr_state(
+                None,
+                ready=False,
+                active_device="error",
+                batch_size=requested_batch_size(),
+                fallback_reason=reason,
+            )
             raise RuntimeError(f"DG_OCR_DEVICE=cuda failed: {reason}") from cuda_err
 
         reason = _sanitize_reason(cuda_err) if cuda_err else "CUDA unavailable"
         log.warning("RapidOCR CUDA unavailable under auto (%s); using CPU.", reason)
-        built = _build_rapidocr(use_cuda=False)
-        engine, providers, ep_opts = built[0], built[1], built[2]
-        batch_size = built[3] if len(built) > 3 else requested_batch_size()
-        _RAPID_OCR = engine
-        limit = _configure_concurrency("cpu")
-        _STATE.update(
-            {
-                "ready": True,
-                "active_device": "cpu",
-                "batch_size": batch_size,
-                "concurrency": limit,
-                "providers": providers,
-                "cuda_ep_options": ep_opts,
-                "fallback_reason": reason,
-            }
-        )
-        return _RAPID_OCR
+        try:
+            built = _build_rapidocr(use_cuda=False)
+            engine, providers, ep_opts = built[0], built[1], built[2]
+            batch_size = built[3] if len(built) > 3 else requested_batch_size()
+            _set_rapidocr_state(
+                engine,
+                ready=True,
+                active_device="cpu",
+                batch_size=batch_size,
+                providers=providers,
+                ep_opts=ep_opts,
+                fallback_reason=reason,
+            )
+            return _RAPID_OCR
+        except (*_INFER_ERRORS, OSError, ImportError, ValueError) as cpu_exc:
+            cpu_reason = _sanitize_reason(cpu_exc)
+            log.warning("RapidOCR CPU fallback also failed (%s); OCR degraded.", cpu_reason)
+            _set_rapidocr_state(
+                None,
+                ready=False,
+                active_device="unavailable",
+                batch_size=requested_batch_size(),
+                fallback_reason=f"{reason}; cpu: {cpu_reason}"[:220],
+            )
+            return None
 
 
 def warmup_ocr() -> dict[str, object]:
@@ -468,19 +537,21 @@ def _extract_rapidocr_lines(output) -> list[str]:
     return []
 
 
-def _invoke_rapidocr(engine, arr):
-    if _CUDA_EXECUTOR is not None and _STATE.get("active_device") == "cuda":
-        return _CUDA_EXECUTOR.submit(engine, arr).result()
-    sem = _RAPID_CONCURRENCY
-    if sem is None:
+def _invoke_rapidocr(engine, arr, device=None, cuda_executor=None, sem=None):
+    with _LOCK:
+        active_dev = _STATE.get("active_device") if device is None else device
+        exec_pool = _CUDA_EXECUTOR if cuda_executor is None else cuda_executor
+        sem_obj = _RAPID_CONCURRENCY if sem is None else sem
+    if exec_pool is not None and active_dev == "cuda":
+        return exec_pool.submit(engine, arr).result()
+    if sem_obj is None:
         return engine(arr)
-    with sem:
+    with sem_obj:
         return engine(arr)
 
 
 def recognize_rapidocr(blob: bytes | None = None, *, image: Image.Image | None = None):
     """Tier-2 detection + recognition OCR fallback via RapidOCR (GPU/CPU)."""
-    global _RAPID_OCR
     try:
         import numpy as np
 
@@ -490,41 +561,98 @@ def recognize_rapidocr(blob: bytes | None = None, *, image: Image.Image | None =
         arr = np.asarray(rgb)
 
         engine = _get_rapidocr()
+        if engine is None:
+            return None
+        with _LOCK:
+            is_singleton = engine is _RAPID_OCR
+            active_dev = _STATE.get("active_device") if is_singleton else "cpu"
+            exec_pool = _CUDA_EXECUTOR if is_singleton else None
+            sem_obj = _RAPID_CONCURRENCY if is_singleton else None
+
         try:
-            output = _invoke_rapidocr(engine, arr)
+            output = _invoke_rapidocr(
+                engine, arr, device=active_dev, cuda_executor=exec_pool, sem=sem_obj
+            )
         except _INFER_ERRORS as exc:
-            if _STATE.get("active_device") == "cuda" and requested_device() == "auto":
+            if active_dev == "cuda" and requested_device() == "auto":
                 reason = _sanitize_reason(exc)
-                log.warning("RapidOCR CUDA inference failed (%s); retrying once on CPU.", reason)
                 with _LOCK:
-                    built = _build_rapidocr(use_cuda=False)
-                    cpu_engine, providers, ep_opts = built[0], built[1], built[2]
-                    batch_size = built[3] if len(built) > 3 else requested_batch_size()
-                    _RAPID_OCR = cpu_engine
-                    limit = _configure_concurrency("cpu")
-                    _STATE.update(
-                        {
-                            "ready": True,
-                            "active_device": "cpu",
-                            "batch_size": batch_size,
-                            "concurrency": limit,
-                            "providers": providers,
-                            "cuda_ep_options": ep_opts,
-                            "fallback_reason": reason,
-                        }
-                    )
-                output = _invoke_rapidocr(cpu_engine, arr)
+                    if _STATE.get("active_device") == "cpu" and _RAPID_OCR is not None:
+                        cpu_engine = _RAPID_OCR
+                        cpu_sem = _RAPID_CONCURRENCY
+                    else:
+                        log.warning(
+                            "RapidOCR CUDA inference failed (%s); retrying once on CPU.",
+                            reason,
+                        )
+                        try:
+                            built = _build_rapidocr(use_cuda=False)
+                        except (*_INFER_ERRORS, OSError, ImportError, ValueError) as cpu_exc:
+                            cpu_reason = _sanitize_reason(cpu_exc)
+                            _set_rapidocr_state(
+                                None,
+                                ready=False,
+                                active_device="unavailable",
+                                batch_size=requested_batch_size(),
+                                fallback_reason=f"{reason}; cpu: {cpu_reason}"[:220],
+                            )
+                            return None
+                        cpu_engine, providers, ep_opts = built[0], built[1], built[2]
+                        batch_size = built[3] if len(built) > 3 else requested_batch_size()
+                        _set_rapidocr_state(
+                            cpu_engine,
+                            ready=True,
+                            active_device="cpu",
+                            batch_size=batch_size,
+                            providers=providers,
+                            ep_opts=ep_opts,
+                            fallback_reason=reason,
+                        )
+                        cpu_sem = _RAPID_CONCURRENCY
+                output = _invoke_rapidocr(
+                    cpu_engine, arr, device="cpu", cuda_executor=None, sem=cpu_sem
+                )
             else:
                 raise
 
         lines = _extract_rapidocr_lines(output)
         return "\n".join(lines)[:12000] if lines else ""
     except (*_INFER_ERRORS, ImportError, OSError, ValueError):
-        if requested_device() == "cuda" and _STATE.get("active_device") == "error":
-            raise
         if requested_device() == "cuda":
             raise
         return None
+
+
+def _ocr_quality(text: str | None) -> tuple[int, int, int, int]:
+    if not text or not text.strip():
+        return (0, 0, 0, 1)
+    pairs = extract(text)
+    complete = sum(1 for bank, _ in pairs if bank)
+    incomplete = len(pairs) - complete
+    folded = fold(text)
+    label_hits = len(
+        re.findall(r"(?im)\b(?:" + LABEL + r")\b\s*(?:\([^)]*\))?\s*:", folded)
+    )
+    garbled = 1 if re.search(
+        r"\b(?:" + LABEL + r")\b[^\n]{0,18}(?:\bct[il1]{2,}|\d[\d.\s]*,\d)",
+        folded,
+    ) else 0
+    return (complete, incomplete, label_hits, garbled)
+
+
+def _needs_tier2(
+    tier1: str | None, *, require_account: bool, qr_count: int
+) -> bool:
+    if not tier1 or not tier1.strip():
+        return True
+    complete, incomplete, label_hits, garbled = _ocr_quality(tier1)
+    if require_account and (complete + incomplete) == 0:
+        return True
+    if incomplete > 0 or garbled:
+        return True
+    if qr_count > complete:
+        return True
+    return label_hits > complete
 
 
 def recognize_with_fallback(
@@ -532,14 +660,21 @@ def recognize_with_fallback(
     *,
     image: Image.Image | None = None,
     require_account: bool = False,
+    qr_count: int = 0,
 ):
-    """Run Tier-1 tesserocr and fall back to Tier-2 RapidOCR when empty or missing STK."""
+    """Run Tier-1 tesserocr and selectively run Tier-2 RapidOCR when quality/evidence is weak."""
     tier1 = recognize(blob, image=image)
-    if tier1 and (not require_account or extract(tier1)):
+    if not _needs_tier2(tier1, require_account=require_account, qr_count=qr_count):
         return tier1
     tier2 = recognize_rapidocr(blob, image=image)
     if tier2:
-        if tier1 and tier1.strip() and tier1.strip() not in tier2:
-            return (tier1.strip() + "\n" + tier2.strip())[:12000]
-        return tier2
-    return tier1
+        if not tier1 or not tier1.strip():
+            return tier2
+        c1, inc1, _, g1 = _ocr_quality(tier1)
+        c2, inc2, _, g2 = _ocr_quality(tier2)
+        if (c2, -inc2, -g2) >= (c1, -inc1, -g1):
+            return tier2
+        return tier1
+    if tier1 and tier1.strip():
+        return tier1
+    return None if tier2 is None else tier1

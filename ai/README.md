@@ -54,8 +54,11 @@ py -3.12 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
 .\.venv\Scripts\python.exe -m pip check
 
-# 2. Chạy AI Worker ngay (hoạt động cả khi chưa có .env)
+# 2. Chạy riêng AI Worker ngay (hoạt động cả khi chưa có .env hoặc thiếu GEMINI_API_KEY)
 .\.venv\Scripts\python.exe ai\run.py
+
+# Hoặc ép chạy CPU hoàn toàn:
+$env:DG_DEVICE = "cpu"; .\.venv\Scripts\python.exe ai\run.py
 ```
 
 Hoặc trên macOS / Linux:

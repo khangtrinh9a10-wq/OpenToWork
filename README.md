@@ -16,14 +16,14 @@ Trước khi chạy dự án, máy cần cài đủ 4 công cụ sau:
 | **Git** | Bất kỳ | `git --version` | `winget install Git.Git` |
 
 > **Phạm vi kiểm chứng nền tảng:**
-> - **Windows 11 x64 (`Python 3.12.10`)**: Đã kiểm thử thực tế cả chế độ **GPU NVIDIA (`CUDAExecutionProvider`)** và **CPU (`DG_DEVICE=cpu`, bản clone sạch)**. Lưu ý `tesserocr==2.13.0` trong `requirements.txt` chỉ được ghim cho Windows Python `3.12`.
-> - **Linux x86_64 / macOS (CPU)**: Launcher đã hỗ trợ đường dẫn `.venv/bin/python`, `chmod +x mvnw` và `npm ci`, nhưng chưa kiểm thử thực tế trên máy vật lý; trên nền tảng ngoài Windows Python `3.12`, OCR dùng Tier-2 `RapidOCR`.
+> - **Windows 11 x64 (`Python 3.12.10`)**: Đã kiểm thử thực tế cả chế độ **GPU NVIDIA (`CUDAExecutionProvider`)** và **CPU (`DG_DEVICE=cpu`, bản clone sạch cô lập)**. Lưu ý `tesserocr==2.13.0` trong `requirements.txt` chỉ được ghim cho Windows Python `3.12`.
+> - **Linux x86_64 / macOS (CPU)**: Launcher đã hỗ trợ `.venv/bin/python`, `chmod +x mvnw`, giải nén link nội bộ Node `bin/npm` an toàn và `npm ci`, nhưng **chưa kiểm thử thực tế trên máy vật lý**; trên nền tảng ngoài Windows Python `3.12`, OCR dùng Tier-2 `RapidOCR`.
 
 ---
 
 ## 2. Chạy nhanh toàn bộ dự án bằng 1 lệnh (`app.py`)
 
-Từ thư mục gốc `OpenToWork/`, tệp [app.py](app.py) **chỉ sử dụng một môi trường Python duy nhất tại `OpenToWork/.venv`** (tự tạo `.venv` ở gốc và cài từ `requirements.txt` nếu chưa có; bỏ qua `ai/.venv` cũ hoặc venv ngoài repo), tự chọn ONNX Runtime **CUDA** (khi có NVIDIA tương thích và `DG_DEVICE=auto`) hoặc **CPU**, tự cài `frontend/node_modules` bằng `npm ci` nếu thiếu, tự tìm/bootstrap JDK 25 & Node và khởi chạy đồng thời cả 3 dịch vụ:
+Từ thư mục gốc `OpenToWork/`, tệp [app.py](app.py) **chỉ sử dụng một môi trường Python duy nhất tại `OpenToWork/.venv`** (tự tạo `.venv` ở gốc và cài từ `requirements.txt` nếu chưa có; bỏ qua `ai/.venv` cũ hoặc venv ngoài repo), tự chọn ONNX Runtime **CUDA** (khi có NVIDIA tương thích và `DG_DEVICE=auto`) hoặc **CPU**, tự cài `frontend/node_modules` bằng `npm ci` nếu thiếu, tự tìm hoặc tải JDK 25 & Node 22 LTS vào cache người dùng (không truyền biến bí mật sang frontend) và khởi chạy đồng thời cả 3 dịch vụ (yêu cầu **DB test hợp lệ** cho Backend khi chạy full stack):
 
 - **Frontend Next.js**: `http://localhost:3000`
 - **Backend Java Spring Boot**: `http://127.0.0.1:8080`
@@ -78,7 +78,7 @@ python app.py --smoke         # Bật cả 3 dịch vụ, kiểm tra E2E rồi t
 
 Tệp mẫu được đặt tại [.env.example](.env.example). Sao chép thành `.env` ngay tại **thư mục gốc `OpenToWork/.env`** (đã được [.gitignore](.gitignore) chặn để không lộ lên GitHub).
 
-> **Mẹo chạy nhanh với `app.py`:** Bạn chỉ cần điền **2 biến bí mật** là `DATABASE_URL` và `GEMINI_API_KEY` (nhận từ trưởng nhóm hoặc tự cấu hình). Khi chạy qua `app.py`, hàm `load_root_env()` tự tách `DATABASE_URL` thành `SUPABASE_DB_URL`, `SUPABASE_DB_USER`, `SUPABASE_DB_PASSWORD` cho Backend Java và tự đặt giá trị mặc định cho các biến cục bộ còn lại.
+> **Mẹo chạy nhanh với `app.py`:** Bạn chỉ cần điền **`DATABASE_URL`** (để dùng DB test cho full stack) và tùy chọn **`GEMINI_API_KEY`** (bỏ trống vẫn chạy bình thường Layer 1: VietQR, OCR, đối chiếu DB). Khi chạy qua `app.py`, hàm `load_root_env()` tự tách `DATABASE_URL` (giữ nguyên tham số SSL như `sslmode=require` và thêm `prepareThreshold=0`) thành `SUPABASE_DB_URL`, `SUPABASE_DB_USER`, `SUPABASE_DB_PASSWORD` cho Backend Java (bỏ qua nếu các biến này còn để trống hoặc là placeholder).
 
 | Biến môi trường | Bắt buộc? | Giá trị mẫu / Ý nghĩa |
 |---|---|---|

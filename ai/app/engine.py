@@ -74,11 +74,69 @@ BANKS = {
     "HSBC": ("458761", "hsbc"),
 }
 BY_BIN = {value[0]: name for name, value in BANKS.items()}
-BANK_RE = re.compile(r"\b(?:" + "|".join(v[1] for v in BANKS.values()) + r")\b")
-NUMBER = re.compile(r"(?<!\w)(?:ct1111|[0-9](?:[. \t]*[0-9]){3,18})(?!\w)")
+_CONTEXTUAL_BANK_PHRASES = frozenset(
+    {
+        "quan doi",
+        "ngoai thuong",
+        "ngoi thuong",
+        "dau tu va phat trien viet nam",
+        "cong thuong",
+        "nong nghiep",
+        "a chau",
+        "phuong dong",
+        "hang hai",
+        "loc phat",
+        "dong nam a",
+        "xuat nhap khau",
+        "an binh",
+        "dai chung",
+        "ban viet",
+        "sai gon ha noi",
+        "sai gon cong thuong",
+    }
+)
+_ALL_BANK_PATTERN = "|".join(v[1] for v in BANKS.values()) + "|ngoi thuong"
+BANK_RE = re.compile(r"\b(?:" + _ALL_BANK_PATTERN + r")\b")
+NUMBER = re.compile(r"(?<!\w)(?:ct1111|[0-9](?:[. \t-]*[0-9]){3,18})(?!\w)")
 LABEL = r"(?:stk|so tk|so tai khoan|tai khoan|tk|so hieu tai khoan)"
-BANK_PREFIX = re.compile(r"\b(?:ngan hang|nh)\b[^\n]{0,45}$")
+BANK_PREFIX = re.compile(r"\b(?:ngan hang|nh|tmcp)\b[^\n]{0,55}$")
+_SAME_LINE_BANK_CTX = re.compile(r"\b(?:ngan hang|nh|tmcp)\b[^\n]{0,45}$")
 Image.MAX_IMAGE_PIXELS = 16_000_000
+
+
+def _match_bank_name(token: str) -> str:
+    if token == "ngoi thuong":
+        return "Vietcombank"
+    return next(k for k, v in BANKS.items() if re.fullmatch(v[1], token))
+
+
+def _find_banks(s: str) -> list[tuple[int, int, str]]:
+    found: list[tuple[int, int, str]] = []
+    for m in BANK_RE.finditer(s):
+        tok = m[0]
+        if tok in _CONTEXTUAL_BANK_PHRASES:
+            line_start = s.rfind("\n", 0, m.start()) + 1
+            if not _SAME_LINE_BANK_CTX.search(s[line_start : m.start()]):
+                continue
+        found.append((m.start(), m.end(), _match_bank_name(tok)))
+    return found
+
+
+def _section_banks(s: str) -> list[tuple[int, str | None]]:
+    """Track section headers like '2. TAI KHOAN TAI VIETCOMBANK' with no digits."""
+    events: list[tuple[int, str | None]] = []
+    pos = 0
+    for line in s.splitlines(keepends=True):
+        clean = line.strip()
+        if clean:
+            if re.search(r"\b(?:kho bac|tien mat)\b", clean):
+                events.append((pos, None))
+            elif re.search(r"\btai khoan\b", clean) and not re.search(r"\d{4,}", clean):
+                line_banks = _find_banks(clean)
+                if len({b for _, _, b in line_banks}) == 1:
+                    events.append((pos, line_banks[0][2]))
+        pos += len(line)
+    return events
 
 
 def fold(s):
@@ -97,66 +155,111 @@ def words(s):
 
 def extract(text):
     s = fold(text)
-    banks = [
-        (
-            m.start(),
-            m.end(),
-            next(k for k, v in BANKS.items() if re.fullmatch(v[1], m[0])),
-        )
-        for m in BANK_RE.finditer(s)
-    ]
+    banks = _find_banks(s)
+    sec_events = _section_banks(s)
     num_matches = list(NUMBER.finditer(s))
     consumed_until = -1
+    used_banks: set[int] = set()
     result = []
     for idx, m in enumerate(num_matches):
+        prev_num_end = num_matches[idx - 1].end() if idx > 0 else 0
         next_num_start = (
             num_matches[idx + 1].start() if idx + 1 < len(num_matches) else len(s)
         )
         left = s[max(0, m.start() - 70) : m.start()]
-        right = s[m.end() : m.end() + 30]
+        right = s[m.end() : m.end() + 40]
+        if re.search(r"\d/\W*$", left) or re.match(r"^\W*/\d", right):
+            continue
         if re.search(
-            r"(?:sdt|lien he|hotline|zalo|dien thoai|nam|ngay|thang|lh)\W*$", left
+            r"(?:sdt|lien he|hotline|zalo|dien thoai|nam|ngay|thang|lh|ma don vi|quan he ngan sach|mst|ma so thue|phong)\W*$",
+            left,
         ):
             continue
-        if re.match(r"\s*(?:vnd|dong|d|trieu|ty|nghin|tuoi)\b", right):
+        labeled = bool(
+            re.search(
+                r"\b" + LABEL + r"\b(?:\W|la\b|so\b|vnd\b|usd\b)*$",
+                left,
+            )
+        )
+        if re.match(r"^\s*\(\s*(?:vnd|usd)\s*\)", right) and labeled:
+            pass
+        elif re.match(r"^\s*(?:trieu|ty|nghin|dong|d|tuoi)\b", right) or (
+            re.match(r"^\s*vnd\b", right) and not labeled
+        ):
             continue
-        labeled = re.search(r"\b" + LABEL + r"\b(?:\W|la\b|so\b)*$", left)
+        if re.match(r"^\d{1,2}-\d{1,2}-(?:19|20)\d{2}$", m[0]) and not labeled:
+            continue
+        if re.search(r"^[^\n]{0,45}\bkho bac\b", right):
+            continue
+
         neighbors = []
-        for start, end, bank in banks:
+        for b_idx, (start, end, bank) in enumerate(banks):
+            if b_idx in used_banks:
+                continue
             if end <= m.start() and start <= consumed_until:
                 continue
-            gap = s[end : m.start()] if end <= m.start() else s[m.end() : start]
+            if start < prev_num_end or end > next_num_start:
+                continue
+            if end <= m.start():
+                gap = s[end : m.start()]
+                if "\n" in gap and idx > 0 and "\n" not in s[prev_num_end:start]:
+                    continue
+            else:
+                gap = s[m.end() : start]
+                if (
+                    "\n" in gap
+                    and idx + 1 < len(num_matches)
+                    and "\n" not in s[end:next_num_start]
+                ):
+                    continue
             if len(gap) <= 40 and re.fullmatch(
-                r"(?:\W|tai\b|ngan hang\b|nh\b|" + LABEL + r"\b)*", gap
+                r"(?:\W|tai\b|ngan hang\b|nh\b|tmcp\b|vnd\b|usd\b|" + LABEL + r"\b)*",
+                gap,
             ):
-                neighbors.append((len(gap), bank))
-        bank = min(neighbors)[1] if neighbors else ""
+                same_line = 0 if "\n" not in gap else 1
+                neighbors.append((same_line, len(gap), b_idx, bank))
+
+        bank = ""
+        if neighbors:
+            _, _, chosen_idx, bank = min(neighbors)
+            used_banks.add(chosen_idx)
+
         if labeled and not bank:
             # A column of bank logos can interleave with the selected banking form in OCR.
             explicit = re.search(
                 r"\bngan hang\s+("
                 + BANK_RE.pattern
-                + r")\s*(?:usd\s*)?"
+                + r")\s*(?:usd\s*|vnd\s*)?"
                 + LABEL
                 + r"\W*$",
                 left,
             )
             if explicit:
-                bank = next(
-                    k for k, v in BANKS.items() if re.fullmatch(v[1], explicit[1])
-                )
+                bank = _match_bank_name(explicit[1])
         if labeled and not bank:
             window_end = min(next_num_start, m.end() + 180)
-            for start, end, candidate in banks:
+            for b_idx, (start, end, candidate) in enumerate(banks):
+                if b_idx in used_banks:
+                    continue
                 if m.end() <= start < window_end:
                     line_start = max(m.end(), s.rfind("\n", m.end(), start) + 1)
                     if BANK_PREFIX.search(s[line_start:start]):
                         bank = candidate
+                        used_banks.add(b_idx)
                         line_end = s.find("\n", end)
                         consumed_until = max(
                             consumed_until, len(s) if line_end == -1 else line_end
                         )
                         break
+        if labeled and not bank:
+            sec_bank = None
+            for ev_pos, ev_bank in sec_events:
+                if ev_pos <= m.start():
+                    sec_bank = ev_bank
+                else:
+                    break
+            if sec_bank:
+                bank = sec_bank
         if labeled and not bank and len({b for _, _, b in banks}) == 1:
             for start, _end, candidate in banks:
                 context = s[max(0, start - 55) : start]
@@ -250,9 +353,28 @@ def decode(image):
         return decode_image(im)
 
 
-def analyze(text, image=None, *, scanned=None, records=None, similar_id=None):
+def analyze(
+    text,
+    image=None,
+    *,
+    scanned=None,
+    records=None,
+    similar_id=None,
+    typed_accounts=None,
+    ocr_accounts=None,
+):
     catalog = CAMPAIGNS if records is None else records
-    typed = extract(text)
+    if typed_accounts is None and ocr_accounts is None:
+        explicit_typed = extract(text)
+        extracted_ocr = []
+        typed = explicit_typed
+    else:
+        explicit_typed = list(typed_accounts or [])
+        extracted_ocr = list(ocr_accounts or [])
+        typed = []
+        for pair in explicit_typed + extracted_ocr:
+            if pair not in typed:
+                typed.append(pair)
     qrs, warnings = (
         scanned if scanned is not None else (decode(image) if image else ([], []))
     )
@@ -266,6 +388,7 @@ def analyze(text, image=None, *, scanned=None, records=None, similar_id=None):
         if row.get("anchors") and all(terms):
             matches.append((row, terms))
     row, terms = matches[0] if len(matches) == 1 else (None, [])
+    confirmed_campaign = len(matches) == 1
     if not matches and similar_id:
         row = next((r for r in catalog if r["id"] == similar_id), None)
         if row:
@@ -284,23 +407,33 @@ def analyze(text, image=None, *, scanned=None, records=None, similar_id=None):
         return all([b, n] in r["accounts"] for b, n in accounts)
 
     shared = any(covers(r) for r in catalog)
-    conflict = bool(
-        typed
-        and qrs
-        and not shared
-        and any(not any(n == m and (not b or b == q) for b, n in typed) for q, m in qrs)
-    )
+    conflict = False
+    if explicit_typed and qrs and not shared:
+        conflict = any(
+            not any(n == m and (not b or b == q) for b, n in explicit_typed)
+            for q, m in qrs
+        )
+    elif extracted_ocr and qrs and not shared:
+        complete_ocr = [(b, n) for b, n in extracted_ocr if b]
+        if complete_ocr:
+            overlap = any(
+                any(b == q and n == m for b, n in complete_ocr) for q, m in qrs
+            )
+            if not overlap or (
+                len(qrs) == 1 and any((b, n) not in qrs for b, n in complete_ocr)
+            ):
+                conflict = True
     if conflict:
         warnings.append("Tài khoản trong chữ và QR không trùng nhau.")
-    if row and any(b and [b, n] not in row["accounts"] for b, n in accounts):
+    if confirmed_campaign and row and any(b and [b, n] not in row["accounts"] for b, n in accounts):
         status = "DIFFERENT"
     elif conflict:
         status = "CONFLICT"
     elif not matches and not row:
         status = "UNVERIFIED"
-    elif warnings:
+    elif (not confirmed_campaign and row) or warnings:
         status = "REVIEW"
-    elif row and accounts and covers(row):
+    elif confirmed_campaign and row and accounts and covers(row):
         status = "MATCH"
     else:
         status = "REVIEW"
@@ -309,7 +442,8 @@ def analyze(text, image=None, *, scanned=None, records=None, similar_id=None):
             "Chưa thấy STK. Thử nhập theo mẫu “STK 0000000000 MB” hoặc tải ảnh QR."
         )
     bank_mismatch = bool(
-        row
+        confirmed_campaign
+        and row
         and any(
             bank and bank != refbank and number == refno
             for bank, number in accounts

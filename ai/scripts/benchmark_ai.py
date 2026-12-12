@@ -11,10 +11,12 @@ import json
 import math
 import os
 import platform
+import socket
 import statistics
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from importlib import metadata
@@ -29,14 +31,23 @@ if str(AI_DIR) not in sys.path:
     sys.path.insert(0, str(AI_DIR))
 
 PUBLIC_IMAGES = [
-    ("redcross_1", "https://redcross.org.vn/wp-content/uploads/2025/08/55075226.png"),
-    ("redcross_2", "https://redcross.org.vn/wp-content/uploads/2025/08/55075249.png"),
+    (
+        "redcross_1",
+        "https://redcross.org.vn/wp-content/uploads/2025/08/55075226.png",
+        "93d88bd09bcdaaa13ac4d4e0bf12600da5a028f90be74bf1e330859aaa4d80d5",
+    ),
+    (
+        "redcross_2",
+        "https://redcross.org.vn/wp-content/uploads/2025/08/55075249.png",
+        "912554656e52ef868243dd7b10636f17c55ce9d4f6781501bfefca01a37e6485",
+    ),
     (
         "chinhphu_3",
         (
             "https://xdcs.cdnchinhphu.vn/446259493575335936/2024/9/11/"
             "z5815963636029b3cbb695bcc0bceb37ea7a9221546ebeplug-1726019030379-17260190307501924793108.jpg"
         ),
+        "7dcf09be1bb09c22f2959e6a70a6fcdbe0ac2e6b9f81131e23743d2b7db3fd87",
     ),
 ]
 
@@ -203,7 +214,7 @@ def _load_public_images(
     loaded: list[tuple[str, bytes, str]] = []
     notes: list[str] = []
     with httpx.Client(follow_redirects=True, timeout=20.0) as client:
-        for name, url in PUBLIC_IMAGES:
+        for name, url, expected_sha in PUBLIC_IMAGES:
             ext = Path(url.split("?")[0]).suffix or ".bin"
             dest = cache_dir / f"{name}{ext}"
             if not dest.exists():
@@ -213,7 +224,12 @@ def _load_public_images(
                 resp.raise_for_status()
                 dest.write_bytes(resp.content)
             blob = dest.read_bytes()
-            loaded.append((name, blob, _sha256_bytes(blob)))
+            actual_sha = _sha256_bytes(blob)
+            if actual_sha != expected_sha:
+                raise RuntimeError(
+                    f"SHA-256 mismatch for {name}: {actual_sha} != {expected_sha}"
+                )
+            loaded.append((name, blob, actual_sha))
 
         if not skip_network:
             try:
@@ -836,6 +852,443 @@ def _run_inner_benchmark(args: argparse.Namespace) -> int:
     return 0
 
 
+def _free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+def _resolve_worker_pid(pid: int) -> int:
+    """On Windows venv, Scripts/python.exe is a stub launcher that spawns base python.exe."""
+    if os.name != "nt":
+        return pid
+    ps_cmd = (
+        f"$c=Get-CimInstance Win32_Process -Filter 'ParentProcessId={pid}' "
+        "| Select-Object -ExpandProperty ProcessId; if($c){$c[0]}"
+    )
+    try:
+        r = subprocess.run(
+            ["powershell", "-NoProfile", "-Command", ps_cmd],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        out = r.stdout.strip().splitlines()
+        if out and out[0].strip().isdigit():
+            return int(out[0].strip())
+    except (OSError, subprocess.SubprocessError, ValueError):
+        pass
+    return pid
+
+
+def _process_rss_mib(pid: int) -> float | None:
+    if os.name != "nt":
+        return None
+    class PROCESS_MEMORY_COUNTERS(ctypes.Structure):
+        _fields_ = [
+            ("cb", ctypes.c_ulong),
+            ("PageFaultCount", ctypes.c_ulong),
+            ("PeakWorkingSetSize", ctypes.c_size_t),
+            ("WorkingSetSize", ctypes.c_size_t),
+            ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+            ("QuotaPagedPoolUsage", ctypes.c_size_t),
+            ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+            ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+            ("PagefileUsage", ctypes.c_size_t),
+            ("PeakPagefileUsage", ctypes.c_size_t),
+        ]
+
+    PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+    PROCESS_VM_READ = 0x0010
+    kernel32 = ctypes.windll.kernel32
+    psapi = ctypes.windll.psapi
+    kernel32.OpenProcess.restype = ctypes.c_void_p
+    kernel32.OpenProcess.argtypes = [ctypes.c_ulong, ctypes.c_bool, ctypes.c_ulong]
+    kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+    psapi.GetProcessMemoryInfo.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(PROCESS_MEMORY_COUNTERS),
+        ctypes.c_ulong,
+    ]
+    handle = kernel32.OpenProcess(
+        PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, False, pid
+    )
+    if not handle:
+        return None
+    try:
+        counters = PROCESS_MEMORY_COUNTERS()
+        counters.cb = ctypes.sizeof(PROCESS_MEMORY_COUNTERS)
+        if psapi.GetProcessMemoryInfo(handle, ctypes.byref(counters), counters.cb):
+            return round(counters.WorkingSetSize / (1024 * 1024), 1)
+        return None
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+class _VramSampler:
+    """Lightweight 200ms GPU-wide VRAM + process RSS sampler (zero PowerShell overhead)."""
+
+    def __init__(self, pid: int, interval_s: float = 0.2):
+        self.pid = pid
+        self.interval_s = interval_s
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+        self.samples: list[dict] = []
+
+    def start(self) -> None:
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    def _run(self) -> None:
+        while not self._stop.is_set():
+            info = _nvidia_info()
+            self.samples.append(
+                {
+                    "gpu_total_vram_used_mib": info.get("vram_used_mib"),
+                    "rss_mib": _process_rss_mib(self.pid),
+                    "t": round(time.monotonic(), 3),
+                }
+            )
+            self._stop.wait(self.interval_s)
+
+    def stop(self) -> dict:
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=3.0)
+        if not self.samples:
+            return {"count": 0}
+
+        def _max_of(key: str):
+            vals = [s[key] for s in self.samples if s.get(key) is not None]
+            return max(vals) if vals else None
+
+        return {
+            "count": len(self.samples),
+            "peak_gpu_total_vram_used_mib": _max_of("gpu_total_vram_used_mib"),
+            "peak_process_rss_mib": _max_of("rss_mib"),
+        }
+
+
+def _validate_extract_body(body: dict) -> bool:
+    qr_cnt = len(body.get("qr_results") or [])
+    stk_cnt = len(body.get("text_stks") or [])
+    hash_cnt = len(body.get("image_hashes") or [])
+    return hash_cnt == 3 and qr_cnt >= 3 and stk_cnt >= 3
+
+
+def _run_http_benchmark(args: argparse.Namespace) -> int:
+    cache_dir = Path(args.cache_dir)
+    public_blobs, net_notes = _load_public_images(cache_dir, args.skip_network)
+
+    port = _free_port()
+    base_url = f"http://127.0.0.1:{port}"
+    srv_env = dict(os.environ)
+    srv_env.update(
+        {
+            "DATABASE_URL": "",
+            "DG_DEVICE": args.device,
+            "DG_OCR_DEVICE": args.device,
+            "DG_EMBEDDING_DEVICE": args.embedding_device,
+            "DG_OCR_BATCH_SIZE": str(args.batch_size),
+            "AI_HOST": "127.0.0.1",
+            "AI_PORT": str(port),
+        }
+    )
+    if args.concurrency_limit:
+        srv_env["DG_OCR_CONCURRENCY"] = str(args.concurrency_limit)
+
+    before_gpu = _nvidia_info()
+    t_start = time.perf_counter()
+    proc = subprocess.Popen(
+        [sys.executable, str(AI_DIR / "run.py")],
+        cwd=str(AI_DIR),
+        env=srv_env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+    vram_timeline: dict[str, dict] = {
+        "1_before_server_start": {
+            "gpu_total_vram_used_mib": before_gpu.get("vram_used_mib"),
+        }
+    }
+    sampler = None
+    try:
+        ready_body = None
+        deadline = time.monotonic() + 90.0
+        with httpx.Client(timeout=5.0) as probe_client:
+            while time.monotonic() < deadline:
+                if proc.poll() is not None:
+                    out = proc.stdout.read() if proc.stdout else ""
+                    raise RuntimeError(f"AI server exited early ({proc.returncode}): {out[-400:]}")
+                try:
+                    r = probe_client.get(f"{base_url}/ready")
+                    if r.status_code == 200 and r.json().get("status") == "ready":
+                        ready_body = r.json()
+                        break
+                    if r.status_code == 503:
+                        raise RuntimeError(f"Server degraded at startup: {r.text}")
+                except httpx.HTTPError:
+                    pass
+                time.sleep(0.25)
+        if ready_body is None:
+            raise TimeoutError("Timed out waiting for AI server /ready")
+        start_to_ready_ms = round((time.perf_counter() - t_start) * 1000, 2)
+        worker_pid = _resolve_worker_pid(proc.pid)
+        sampler = _VramSampler(worker_pid, interval_s=0.2)
+        vram_timeline["2_after_lifespan_warmup_ready"] = {
+            **_gpu_memory_snapshot(worker_pid),
+            "rss_mib": _process_rss_mib(worker_pid),
+        }
+
+        files_payload = [
+            (
+                "images",
+                (
+                    f"{name}.png" if name.startswith("redcross") else f"{name}.jpg",
+                    blob,
+                    "image/png" if name.startswith("redcross") else "image/jpeg",
+                ),
+            )
+            for name, blob, _ in public_blobs
+        ]
+
+        sampler.start()
+        with httpx.Client(base_url=base_url, timeout=30.0) as client:
+            # First request directly after /ready (no primer image run before this!)
+            t_first = time.perf_counter()
+            r_first = client.post("/v1/extract", files=files_payload)
+            first_after_ready_ms = round((time.perf_counter() - t_first) * 1000, 2)
+            assert r_first.status_code == 200, r_first.text
+            first_body = r_first.json()
+            assert _validate_extract_body(first_body), first_body
+            vram_timeline["3_after_first_request"] = {
+                **_gpu_memory_snapshot(worker_pid),
+                "rss_mib": _process_rss_mib(worker_pid),
+            }
+
+            print(
+                f"[HTTP-BENCH:{args.label}] Warmup ({args.warmup}) + {args.runs} sequential runs...",
+                file=sys.stderr,
+                flush=True,
+            )
+            for _ in range(args.warmup):
+                rw = client.post("/v1/extract", files=files_payload)
+                assert rw.status_code == 200 and _validate_extract_body(rw.json())
+
+            seq_lat: list[float] = []
+            seq_errors = 0
+            for _ in range(args.runs):
+                s = time.perf_counter()
+                try:
+                    rs = client.post("/v1/extract", files=files_payload)
+                    ok = rs.status_code == 200 and _validate_extract_body(rs.json())
+                except httpx.HTTPError:
+                    ok = False
+                if ok:
+                    seq_lat.append((time.perf_counter() - s) * 1000)
+                else:
+                    seq_errors += 1
+            vram_timeline["4_after_sequential"] = {
+                **_gpu_memory_snapshot(worker_pid),
+                "rss_mib": _process_rss_mib(worker_pid),
+            }
+
+            conc_results = {}
+            for c_level in [int(x) for x in args.concurrency.split(",") if x.strip()]:
+                total_reqs = max(8, c_level * 4)
+
+                def _one(_idx: int) -> tuple[bool, float]:
+                    s = time.perf_counter()
+                    try:
+                        rc = client.post("/v1/extract", files=files_payload)
+                        ok = rc.status_code == 200 and _validate_extract_body(rc.json())
+                    except httpx.HTTPError:
+                        ok = False
+                    return ok, (time.perf_counter() - s) * 1000
+
+                t_c = time.perf_counter()
+                with ThreadPoolExecutor(max_workers=c_level) as pool:
+                    outcomes = list(pool.map(_one, range(total_reqs)))
+                wall_s = time.perf_counter() - t_c
+                ok_lat = [lat for ok, lat in outcomes if ok]
+                errs = sum(1 for ok, _ in outcomes if not ok)
+                snap = {
+                    **_gpu_memory_snapshot(worker_pid),
+                    "rss_mib": _process_rss_mib(worker_pid),
+                }
+                vram_timeline[f"5_concurrency_{c_level}"] = snap
+                conc_results[str(c_level)] = {
+                    "requests": total_reqs,
+                    "errors": errs,
+                    "wall_s": round(wall_s, 3),
+                    "throughput_req_s": round(len(ok_lat) / max(wall_s, 1e-6), 3),
+                    "latency": _summarize(ok_lat) if ok_lat else None,
+                    "vram": snap,
+                }
+
+            soak_summary = None
+            if args.soak_requests > 0:
+                print(
+                    f"[HTTP-BENCH:{args.label}] Running {args.soak_requests}-request soak...",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                soak_lat: list[float] = []
+                soak_errors = 0
+                soak_checkpoints: list[dict] = []
+                for idx in range(1, args.soak_requests + 1):
+                    s = time.perf_counter()
+                    try:
+                        r_soak = client.post("/v1/extract", files=files_payload)
+                        ok = r_soak.status_code == 200 and _validate_extract_body(r_soak.json())
+                    except httpx.HTTPError:
+                        ok = False
+                    if ok:
+                        soak_lat.append((time.perf_counter() - s) * 1000)
+                    else:
+                        soak_errors += 1
+                    if idx in {1, 25, 50, 75, args.soak_requests}:
+                        soak_checkpoints.append(
+                            {
+                                "request": idx,
+                                **_gpu_memory_snapshot(worker_pid),
+                                "rss_mib": _process_rss_mib(worker_pid),
+                            }
+                        )
+                vram_timeline["6_after_soak"] = soak_checkpoints[-1]
+                soak_summary = {
+                    "requests": args.soak_requests,
+                    "errors": soak_errors,
+                    "latency": _summarize(soak_lat) if soak_lat else None,
+                    "checkpoints": soak_checkpoints,
+                }
+
+            # Quality check over real HTTP endpoints (masked STKs only, no raw numbers printed)
+            r_unrel1 = client.post(
+                "/v1/check",
+                data={"text": "Mọi người chung tay giúp gia đình em sau vụ cháy nhà ở Đà Nẵng. STK 9876543210 MB"},
+            ).json()
+            r_unrel2 = client.post(
+                "/v1/check",
+                data={"text": "Xin quyên góp sách vở cho các em học sinh miền núi. STK 9876543210 MB"},
+            ).json()
+            r_multi_qr = client.post(
+                "/v1/check",
+                files=[("image", ("chinhphu_3.jpg", public_blobs[2][1], "image/jpeg"))],
+            ).json()
+
+        sampler_peak = sampler.stop()
+        ready_end = httpx.get(f"{base_url}/ready", timeout=5.0).json()
+    finally:
+        if sampler is not None:
+            sampler.stop()
+        if proc.poll() is None:
+            if os.name == "nt":
+                subprocess.run(
+                    ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                    capture_output=True,
+                    check=False,
+                )
+            else:
+                proc.terminate()
+            try:
+                proc.wait(timeout=8)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+
+    time.sleep(1.0)
+    post_exit_gpu = _nvidia_info()
+    vram_timeline["7_after_server_exit"] = {
+        "gpu_total_vram_used_mib": post_exit_gpu.get("vram_used_mib"),
+    }
+
+    ort_profile = (
+        _run_ort_profile_subprocess(cache_dir, args.device, args.batch_size)
+        if args.profile_ort
+        else None
+    )
+    e5_bench = _benchmark_e5() if args.include_e5 else None
+
+    extracted_account_sigs = sorted(
+        hashlib.sha256(
+            f"{x.get('bank_bin') or ''}:{x.get('normalized_stk') or ''}".encode()
+        ).hexdigest()[:12]
+        for x in first_body.get("text_stks", [])
+    )
+    qr_account_sigs = sorted(
+        hashlib.sha256(
+            f"{x.get('bank_bin') or ''}:{x.get('normalized_stk') or ''}".encode()
+        ).hexdigest()[:12]
+        for x in first_body.get("qr_results", [])
+    )
+    report = {
+        "label": args.label,
+        "transport": "http_uvicorn",
+        "meta": {
+            "os": f"{platform.system()} {platform.release()} ({platform.machine()})",
+            "python": platform.python_version(),
+            "sys_prefix": sys.prefix,
+            "cpu_count": os.cpu_count(),
+            "dg_device": args.device,
+            "dg_ocr_device": args.device,
+            "dg_embedding_device": args.embedding_device,
+            "dg_ocr_batch_size": args.batch_size,
+            "packages": {
+                "onnxruntime": _pkg_version("onnxruntime"),
+                "onnxruntime_gpu": _pkg_version("onnxruntime-gpu"),
+                "rapidocr": _pkg_version("rapidocr"),
+                "tesserocr": _pkg_version("tesserocr"),
+                "torch": _pkg_version("torch"),
+                "sentence_transformers": _pkg_version("sentence-transformers"),
+            },
+            "gpu": _nvidia_info(),
+            "dataset_sha256": {name: sha for name, _, sha in public_blobs},
+            "network_notes": net_notes,
+        },
+        "cold_start": {
+            "process_start_to_ready_ms": start_to_ready_ms,
+            "lifespan_warmup_included": True,
+            "first_request_after_ready_3imgs_ms": first_after_ready_ms,
+        },
+        "warm_extract_3imgs": _summarize(seq_lat) if seq_lat else None,
+        "sequential_errors": seq_errors,
+        "concurrency": conc_results,
+        "soak_test": soak_summary,
+        "vram_timeline": vram_timeline,
+        "vram_sampler_200ms": sampler_peak,
+        "quality_checks": {
+            "text_stk_count": len(first_body.get("text_stks", [])),
+            "text_stk_hashes": extracted_account_sigs,
+            "qr_count": len(first_body.get("qr_results", [])),
+            "qr_hashes": qr_account_sigs,
+            "qr_in_text_matched": sum(
+                1
+                for q in first_body.get("qr_results", [])
+                if any(
+                    t.get("bank_bin") == q.get("bank_bin")
+                    and t.get("normalized_stk") == q.get("normalized_stk")
+                    for t in first_body.get("text_stks", [])
+                )
+            ),
+            "chinhphu_3_check_status": r_multi_qr.get("status"),
+            "chinhphu_3_qr_status": r_multi_qr.get("qr_status"),
+            "unrelated_fire_status": r_unrel1.get("status"),
+            "unrelated_books_status": r_unrel2.get("status"),
+        },
+        "ocr_runtime_status": ready_end.get("ocr"),
+        "ort_profile": ort_profile,
+        "e5_benchmark": e5_bench,
+    }
+    text_out = json.dumps(report, ensure_ascii=False, indent=2)
+    if args.output:
+        Path(args.output).parent.mkdir(parents=True, exist_ok=True)
+        Path(args.output).write_text(text_out, encoding="utf-8")
+    print(text_out)
+    return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Benchmark DonateGuard AI Worker.")
     parser.add_argument("--label", default="run", help="Benchmark run label.")
@@ -845,6 +1298,7 @@ def main() -> int:
         default=str(Path(tempfile.gettempdir()) / "donateguard_bench_cache"),
         help="Cache directory outside repo for public sample images.",
     )
+    parser.add_argument("--transport", choices=("http", "testclient"), default="http")
     parser.add_argument("--warmup", type=int, default=3)
     parser.add_argument("--runs", type=int, default=30)
     parser.add_argument("--soak-requests", type=int, default=100)
@@ -864,8 +1318,10 @@ def main() -> int:
         return _ort_profile_worker(Path(args.cache_dir), args.device, args.batch_size)
     if args.inner:
         return _run_inner_benchmark(args)
+    if args.transport == "http":
+        return _run_http_benchmark(args)
 
-    # Outer wrapper: run inner benchmark in subprocess, wait for exit, then measure reclaimed VRAM.
+    # TestClient subprocess wrapper
     child_cmd = [sys.executable, __file__, "--inner", *sys.argv[1:]]
     proc = subprocess.run(child_cmd, capture_output=True, text=True, check=False)
     if proc.stderr:

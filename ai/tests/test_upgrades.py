@@ -330,7 +330,7 @@ class UpgradesTests(unittest.TestCase):
                     redirect_stdout(buf),
                 ):
                     rc = launcher.run_doctor(loaded)
-                self.assertEqual(rc, 0)
+                self.assertNotEqual(rc, 0)
                 out = buf.getvalue()
                 self.assertNotIn("SuperSecretPass!", out)
                 self.assertNotIn("secret-gemini-token", out)

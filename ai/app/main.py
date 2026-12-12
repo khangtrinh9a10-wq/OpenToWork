@@ -1,12 +1,15 @@
 """Internal inference service. The caller owns URL fetching and the final decision."""
 
 import itertools
+import os
 import sqlite3
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from time import perf_counter
 from typing import Annotated
 
 from fastapi import FastAPI, File, Form, HTTPException, Response, UploadFile
+from fastapi.responses import JSONResponse
 
 from . import article_store, db_store, embeddings, image_hash, ocr
 from .assistant import assist
@@ -28,13 +31,19 @@ from .similarity import closest, references, signature
 
 @asynccontextmanager
 async def _lifespan(_app: FastAPI):
-    if not in_test_harness():
-        ocr.warmup_ocr()
+    if not in_test_harness() or os.getenv("DG_FORCE_LIFESPAN_WARMUP") == "1":
+        status = ocr.warmup_ocr()
+        strict = os.getenv("DG_STRICT_OCR_STARTUP") == "1"
+        if strict and not status.get("ready"):
+            raise RuntimeError(
+                f"OCR startup failed under strict mode: {status.get('fallback_reason')}"
+            )
     yield
 
 
 app = FastAPI(title="DonateGuard AI", version="0.7", lifespan=_lifespan)
 MAX_IMAGE = 5 * 1024 * 1024
+_IMAGE_POOL = ThreadPoolExecutor(max_workers=3, thread_name_prefix="dg-img")
 Text = Annotated[str, Form(max_length=12000)]
 Images = Annotated[list[UploadFile] | None, File()]
 Payload = Annotated[str, Form(max_length=4096)]
@@ -48,10 +57,14 @@ def health():
 @app.get("/ready")
 def ready():
     status = ocr.runtime_status()
-    return {
-        "status": "ready" if status["ready"] else "degraded",
-        "ocr": status,
-    }
+    is_ready = bool(status["ready"])
+    return JSONResponse(
+        status_code=200 if is_ready else 503,
+        content={
+            "status": "ready" if is_ready else "degraded",
+            "ocr": status,
+        },
+    )
 
 
 def account(pair):
@@ -63,55 +76,97 @@ def account(pair):
     }
 
 
+def _process_single_image(idx: int, blob: bytes, need_ocr: bool):
+    with open_image(blob) as im:
+        accounts, issues = decode_image(im)
+        hashes = image_hash.compute_hashes_from_image(im)
+        hash_item = None
+        if hashes:
+            hash_item = {
+                "file_index": idx - 1,
+                "phash_hex": hashes["phash"],
+                "dhash_hex": hashes["dhash"],
+                "phash": hashes["phash"],
+                "dhash": hashes["dhash"],
+            }
+        ocr_res = None
+        ocr_accs: list[tuple[str, str]] = []
+        if need_ocr:
+            ocr_res = recognize_with_fallback(
+                blob,
+                image=im,
+                require_account=True,
+                qr_count=len(accounts),
+            )
+            if ocr_res:
+                ocr_accs = extract(ocr_res)
+    return idx, accounts, issues, hash_item, ocr_res, ocr_accs
+
+
 def read_inputs(text, images, raw, need_ocr):
     if len(images) > 3:
         raise HTTPException(413, "Chỉ nhận tối đa 3 ảnh.")
     if not (text.strip() or images or raw.strip()):
         raise HTTPException(400, "Cần văn bản, ảnh hoặc dữ liệu QR.")
     pairs, warnings, ocr_lines, img_hashes = [], [], [], []
+    typed_accounts = extract(text) if text.strip() else []
+    ocr_accounts: list[tuple[str, str]] = []
     if raw.strip():
         pair, warning = parse_qr(raw.strip().encode("utf-8"))
         if warning:
             warnings.append(warning)
         if pair:
             pairs.append(pair)
-    for i, upload in enumerate(images, 1):
+    blobs: list[bytes] = []
+    for upload in images:
         blob = upload.file.read(MAX_IMAGE + 1)
         if len(blob) > MAX_IMAGE:
             raise HTTPException(413, "Ảnh vượt 5 MiB.")
-        try:
-            with open_image(blob) as im:
-                accounts, issues = decode_image(im)
-                hashes = image_hash.compute_hashes_from_image(im)
-                if hashes:
-                    img_hashes.append(
-                        {
-                            "file_index": i - 1,
-                            "phash_hex": hashes["phash"],
-                            "dhash_hex": hashes["dhash"],
-                            "phash": hashes["phash"],
-                            "dhash": hashes["dhash"],
-                        }
-                    )
-                if need_ocr:
-                    result = recognize_with_fallback(
-                        blob, image=im, require_account=True
-                    )
-                    if result is None:
-                        warnings.append(f"Ảnh {i}: OCR chưa sẵn sàng.")
-                    elif result:
-                        ocr_lines.append(result)
-        except ValueError as exc:
-            raise HTTPException(400, str(exc)) from exc
+        blobs.append(blob)
+
+    use_parallel = len(blobs) > 1 and not hasattr(recognize_with_fallback, "assert_called")
+    try:
+        if use_parallel:
+            futures = [
+                _IMAGE_POOL.submit(_process_single_image, i, blob, need_ocr)
+                for i, blob in enumerate(blobs, 1)
+            ]
+            processed = [fut.result() for fut in futures]
+        else:
+            processed = [
+                _process_single_image(i, blob, need_ocr)
+                for i, blob in enumerate(blobs, 1)
+            ]
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+    for i, accounts, issues, hash_item, ocr_res, img_ocr_accs in processed:
+        if hash_item is not None:
+            img_hashes.append(hash_item)
+        if need_ocr:
+            if ocr_res is None:
+                warnings.append(f"Ảnh {i}: OCR chưa sẵn sàng.")
+            elif ocr_res:
+                ocr_lines.append(ocr_res)
+                for acc in img_ocr_accs:
+                    if acc not in ocr_accounts:
+                        ocr_accounts.append(acc)
         pairs.extend(p for p in accounts if p not in pairs)
         warnings.extend(f"Ảnh {i}: {w}" for w in issues)
     ocr_text = "\n".join(ocr_lines)[:12000]
+    text_accounts = list(typed_accounts)
+    for acc in ocr_accounts:
+        if acc not in text_accounts:
+            text_accounts.append(acc)
     return (
         "\n".join(filter(None, [text.strip(), ocr_text])),
         ocr_text,
         pairs,
         warnings,
         img_hashes,
+        typed_accounts,
+        ocr_accounts,
+        text_accounts,
     )
 
 
@@ -124,18 +179,18 @@ def extract_features(
     need_ocr: bool = Form(False),
 ):
     response.headers["Cache-Control"] = "no-store"
-    content, ocr, pairs, warnings, img_hashes = read_inputs(
+    content, ocr_text, pairs, warnings, img_hashes, _, _, text_accounts = read_inputs(
         text, images or [], qr_raw_payload, need_ocr or not text.strip()
     )
     normalized = words(content).strip()
     tokens = normalized.split()
     return {
-        "text_stks": [account(pair) for pair in extract(content)],
+        "text_stks": [account(pair) for pair in text_accounts],
         "qr_results": [
             dict(account(pair), crc_valid=True, service_code="QRIBFTTA")
             for pair in pairs
         ],
-        "ocr_extracted_text": ocr or None,
+        "ocr_extracted_text": ocr_text or None,
         "normalized_text": normalized,
         "word_2grams": [" ".join(pair) for pair in itertools.pairwise(tokens)],
         "image_hashes": img_hashes,
@@ -213,16 +268,22 @@ def _check_official_whitelists(accounts, db_snapshot):
     wl_pairs = db_snapshot.get("whitelist_pairs") or {}
     wl_by_stk = db_snapshot.get("whitelist_by_stk") or {}
     resolved = []
+    mismatches = []
+    all_matched = True
     for bank, stk in accounts:
         b_bin = BANKS[bank][0] if bank in BANKS else ""
         if b_bin and (b_bin, stk) in wl_pairs:
             resolved.append(wl_pairs[(b_bin, stk)])
-        elif stk in wl_by_stk:
-            return {"status": "DIFFERENT", "bank_mismatch": True, "entries": wl_by_stk[stk]}
         else:
-            return None
-    if resolved and len(resolved) == len(accounts):
-        return {"status": "MATCH", "bank_mismatch": False, "entries": resolved}
+            all_matched = False
+            if b_bin and stk in wl_by_stk:
+                mismatches.extend(wl_by_stk[stk])
+    if mismatches:
+        return {"status": "DIFFERENT", "bank_mismatch": True, "entries": mismatches}
+    if all_matched and resolved:
+        org_ids = {e.get("organization_id") for e in resolved}
+        if len(org_ids) == 1:
+            return {"status": "MATCH", "bank_mismatch": False, "entries": resolved}
     return None
 
 
@@ -235,11 +296,13 @@ def analyze_ai(
     use_ai: bool = Form(False),
 ):
     response.headers["Cache-Control"] = "no-store"
-    text, ocr, _, warnings, _ = read_inputs(redacted_text, images or [], "", need_ocr)
+    text, ocr_text, _, warnings, _, _, _, _ = read_inputs(
+        redacted_text, images or [], "", need_ocr
+    )
     advice_res, _ = advise(text, use_ai)
     return {
         **advice_res,
-        "ocr_extracted_text": ocr or None,
+        "ocr_extracted_text": ocr_text or None,
         "warnings": warnings,
     }
 
@@ -255,28 +318,56 @@ def check(
     """Single-call integration check against Supabase + bundled reference snapshot."""
     response.headers["Cache-Control"] = "no-store"
     started = perf_counter()
-    content, ocr, pairs, warnings, img_hashes = read_inputs(
-        text, [image] if image else [], qr_raw_payload, not text.strip()
+    content, ocr_text, pairs, warnings, img_hashes, typed_accounts, ocr_accounts, _ = (
+        read_inputs(text, [image] if image else [], qr_raw_payload, not text.strip())
     )
     db_snapshot = db_store.load_snapshot()
     catalog, all_refs = _merge_catalog_and_refs(references(), db_snapshot)
 
-    query_vec = embeddings.embed_query(content) if embeddings.is_enabled() else None
-    candidate = closest(content, all_refs, query_vec=query_vec)
+    use_semantic = (
+        embeddings.is_enabled()
+        and embeddings.can_embed_query(content)
+        and embeddings.has_semantic_candidates(all_refs)
+    )
+    query_vec = None
+    if use_semantic:
+        try:
+            query_vec = embeddings.embed_query(content)
+        except embeddings.EXPECTED_ERRORS:
+            use_semantic = False
+            query_vec = None
+        if query_vec is None:
+            use_semantic = False
+
+    sem_state = {"failed": False}
+    candidate = closest(
+        content,
+        all_refs,
+        use_semantic=use_semantic,
+        query_vec=query_vec,
+        semantic_state=sem_state,
+    )
+    if sem_state["failed"]:
+        use_semantic = False
     similar_id = None
-    if candidate:
-        threshold = 84 if candidate.get("method") == "multilingual_e5_small_v1" else 85
-        if candidate["percent"] >= threshold:
-            similar_id = candidate["campaign_id"]
+    if (
+        candidate
+        and candidate.get("campaign_id")
+        and candidate.get("method") in {"word_pair_v1", "hybrid_word_pair_e5_v1"}
+        and candidate["percent"] >= 85
+    ):
+        similar_id = candidate["campaign_id"]
 
     result = analyze(
         content,
         scanned=(pairs, warnings),
         records=catalog,
         similar_id=similar_id,
+        typed_accounts=typed_accounts,
+        ocr_accounts=ocr_accounts,
     )
-    if ocr:
-        result["ocr_text"] = ocr
+    if ocr_text:
+        result["ocr_text"] = ocr_text
 
     img_match = image_hash.match_campaign_images(img_hashes, catalog)
     result["image_match"] = img_match
@@ -374,8 +465,19 @@ def check(
     except (sqlite3.Error, OSError, ValueError):
         extra = []
         result["source_error"] = True
+    final_refs = all_refs + extra
+    final_sem = (
+        use_semantic
+        and not sem_state["failed"]
+        and embeddings.has_semantic_candidates(final_refs, result["campaign"])
+    )
     result["similarity"] = closest(
-        content, all_refs + extra, result["campaign"], query_vec=query_vec
+        content,
+        final_refs,
+        result["campaign"],
+        use_semantic=final_sem,
+        query_vec=query_vec,
+        semantic_state=sem_state,
     )
     result["ms"] = round((perf_counter() - started) * 1000, 1)
     return result

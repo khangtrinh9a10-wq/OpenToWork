@@ -160,3 +160,29 @@ Tất cả cùng 3 ảnh công khai, cùng máy, chế độ nguồn cắm đi�
      python app.py
      ```
    - Chế độ này không dò `nvidia-smi`, không nạp CUDA/cuDNN DLL và giữ VRAM ở **`0 MiB`**.
+
+---
+
+## 9. Kết quả Benchmark HTTP Uvicorn thực tế sau tối ưu MVP (`_IMAGE_POOL` + `benchmark_ai.py --transport http`)
+
+Đo lại bằng máy chủ **Uvicorn thực (`ai/run.py` trên cổng ephemeral)**, không chạy ảnh mồi trước request đầu tiên sau `/ready`, lấy mẫu GPU + RAM nền mỗi `200 ms`, và kiểm tra nội dung JSON + độ chính xác trích xuất 4/4 cặp QR–OCR trên `chinhphu_3.jpg`:
+
+*(Đây là baseline phương pháp HTTP Uvicorn mới, tách riêng khỏi số đo `TestClient` ở các mục 4–5 phía trên.)*
+
+| Chỉ số (`POST /v1/extract`, 3 ảnh công khai) | CPU HTTP (`DG_OCR_DEVICE=cpu`, `b=4`) | GPU RTX 3060 HTTP (`DG_OCR_DEVICE=cuda`, `b=4`) | Ghi chú |
+|---|---:|---:|---|
+| **Process start → `/ready`** *(gồm lifespan warmup)* | `2987,01 ms` | `4512,37 ms` | Khởi tạo & warmup ORT |
+| **First request sau `/ready`** *(không ảnh mồi)* | `4741,56 ms` | `3307,69 ms` | Lần chạy thực đầu tiên |
+| **Warm P50 (IQR), N=30** | `3306,35 ms` (`57,20`) | **`2940,21 ms`** (`18,94`) | Đã giảm dưới 3 s ở P50 |
+| **Warm Mean ± Std, N=30** | `3326,55 ± 88,42 ms` | **`2958,72 ± 71,29 ms`** | 0 lỗi / 30 lượt |
+| **Warm P95, N=30** | `3424,54 ms` | **`3057,53 ms`** | Còn vượt ngưỡng `3000 ms` `57,53 ms` |
+| **Concurrency `1 / 2 / 4` (Throughput)** | `0,292 / 0,321 / 0,319 req/s` | `0,338 / 0,386 / 0,343 req/s` | 0 lỗi ở mọi mức |
+| **Concurrency `4` P95 latency** | `12716,75 ms` | `12944,18 ms` | Tuần tự hóa GPU `c=1` |
+| **Soak 100 req GPU P50 / P95** | — | `3139,29 ms` / `3508,28 ms` | **0 lỗi / 100 req**, 0 OOM |
+| **Peak VRAM (sampler 200 ms / WDDM)** | **`0 MiB`** (`0,0 MiB`) | **`947 MiB`** (`938,9 MiB` Dedicated, `78,0 MiB` Shared) | Giữ phẳng từ req #1 → #100 |
+| **Peak RAM RSS (OCR / +E5 cuối run)** | `261,6 MiB` / `1421,4 MiB` | `1445,6 MiB` / `2580,1 MiB` | — |
+| **ORT Profiling (cô lập)** | — | `Det`: `570/570` CUDA · `Cls`: `6870/6870` CPU · `Rec`: `5430` CUDA / `60` CPU | Xác nhận GPU thực thi |
+| **Chất lượng cặp QR–OCR (`chinhphu_3.jpg`)** | **4/4** khớp cặp `(bank_bin, STK)` | **4/4** khớp cặp `(bank_bin, STK)` | Không còn `CONFLICT` oan |
+| **Cảnh báo oan E5 trên câu không liên quan** | **0/2** (`UNVERIFIED`) | **0/2** (`UNVERIFIED`) | — |
+
+> **Đánh giá trung thực mục tiêu `P95 warm GPU < 3000 ms`:** Song song hóa bước tiền xử lý + Tier-1 `tesserocr` qua `_IMAGE_POOL` đã kéo warm GPU HTTP P50 xuống **`2940,21 ms`** (`-208 ms` so với `3148,67 ms`) và P95 xuống **`3057,53 ms`** (`-523 ms` so với `3580,41 ms`), đồng thời giữ nguyên đỉnh VRAM **`947 MiB` (`< 1 GiB`)** và nâng khớp cặp QR–OCR trên `chinhphu_3.jpg` lên **4/4**. Tuy nhiên **`3057,53 ms` vẫn nhỉnh hơn ngưỡng `3000 ms` khoảng `57,5 ms`** vì 2 ảnh `redcross_1`/`redcross_2` không chứa STK nên vẫn phải chạy tuần tự qua Tier-2 RapidOCR GPU (`batch=4`) để bảo toàn độ nhạy. Bước tối ưu tiếp theo nếu cần ép sâu dưới `3000 ms` là thử `DG_OCR_BATCH_SIZE=8` (đổi thêm ~`430 MiB` VRAM, vẫn dưới trần `3 GiB`) sau khi đo riêng soak 100 request trên cấu hình đó.
