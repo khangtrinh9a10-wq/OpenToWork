@@ -6,7 +6,7 @@
 
 | Chủ sở hữu | Phạm vi ghi | Trách nhiệm |
 |---|---|---|
-| **Long** *(Trưởng nhóm / AI Engineer)* | `ai/**`, `requirements.txt`, `requirements-dev.txt`, `CONTRACT.md`, và cập nhật khung gốc (`README.md`, `.gitignore`, `.env.example`, `AGENTS.md`) khi thống nhất cấu trúc nhóm | Python, FastAPI nội bộ, OCR, VietQR, trích STK, so khớp, Gemini, hợp đồng dữ liệu liên module, thư viện dùng chung ở gốc và test của worker |
+| **Long** *(Trưởng nhóm / AI Engineer)* | `ai/**`, `requirements.txt`, `requirements-dev.txt`, `CONTRACT.md`, và cập nhật khung gốc (`README.md`, `.gitignore`, `.env.example`, `AGENTS.md`) khi thống nhất cấu trúc nhóm | Python, FastAPI nội bộ, OCR 2 tầng, VietQR, trích STK, Hybrid Similarity (`multilingual-e5-small`), pHash/dHash, Gemini, truy xuất DB theo hợp đồng, thư viện dùng chung ở gốc và test của worker |
 | **Huy** | `frontend/**`, `pitch/**` | Giao diện, PWA, nhập liệu, hiển thị bằng chứng và trình bày |
 | **Hào** | `backend/**` gồm `backend/database/**`, `contracts/**`, `api-spec.md` | API ứng dụng, lấy bài từ link, điều phối worker, quyết định rủi ro, PostgreSQL và migration |
 | **Khang** | `infra/**`, `.github/workflows/**`, `data/**`, `tools/**`, `tests/e2e/**`, phối hợp bảo trì `README.md`, `.gitignore`, `.env.example` ở gốc | Cấu hình triển khai, CI, dữ liệu dùng chung, kiểm thử tích hợp và hướng dẫn chạy |

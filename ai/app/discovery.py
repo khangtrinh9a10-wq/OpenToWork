@@ -1,22 +1,24 @@
-"""Only published posts returned by a trusted publisher. Never dereference a model-generated URL."""
+"""Only published posts returned by an allowlisted official publisher. Never dereference a model-generated URL."""
 
 import json
 import re
 import ssl
 from datetime import date
-from urllib.parse import urlsplit
+from urllib.parse import urljoin, urlsplit
 
 import httpx
 from bs4 import BeautifulSoup
 
-from .engine import words
+from .engine import BANKS, extract, words
 from .similarity import compare, signature
 
-HOSTS = ("redcross.org.vn", "quyhyvong.com")
+WP_HOSTS = ("redcross.org.vn", "quyhyvong.com")
+PORTAL_HOSTS = ("mattran.org.vn", "m.mattran.org.vn", "baochinhphu.vn")
+HOSTS = WP_HOSTS + PORTAL_HOSTS
 
 
 def fetch_posts(host, params):
-    if host not in HOSTS:
+    if host not in WP_HOSTS:
         raise ValueError("Publisher not supported")
     opts = dict(per_page=4, _fields="id,link,title,content,date,status,type", **params)
     with (
@@ -38,6 +40,86 @@ def fetch_posts(host, params):
         return json.loads(data)
 
 
+def _fetch_html(url, expected_hosts):
+    parts = urlsplit(url)
+    if parts.scheme != "https" or parts.netloc not in expected_hosts:
+        raise ValueError("URL outside official allowlist")
+    with (
+        httpx.Client(
+            timeout=4,
+            trust_env=False,
+            follow_redirects=False,
+            verify=ssl.create_default_context(),
+        ) as client,
+        client.stream("GET", url) as reply,
+    ):
+        reply.raise_for_status()
+        if "text/html" not in reply.headers.get("content-type", ""):
+            raise ValueError("Expected HTML page")
+        data = bytearray()
+        for chunk in reply.iter_bytes():
+            data.extend(chunk)
+            if len(data) > 2_000_000:
+                raise ValueError("Page too large")
+        return data.decode("utf-8", errors="ignore")
+
+
+def search_portal_articles(host, query):
+    """Best-effort allowlisted search on official national portals (mattran/baochinhphu)."""
+    if host not in PORTAL_HOSTS:
+        return []
+    search_url = (
+        f"https://{host}/tim-kiem.htm"
+        if host == "baochinhphu.vn"
+        else f"https://{host}/tim-kiem.html"
+    )
+    param_key = "keywords" if host == "baochinhphu.vn" else "keyword"
+    full_search = str(httpx.URL(search_url, params={param_key: query}))
+    html = _fetch_html(full_search, PORTAL_HOSTS)
+    soup = BeautifulSoup(html, "html.parser")
+    links = []
+    for a in soup.select("a[href]"):
+        href = urljoin(f"https://{host}/", a["href"])
+        parts = urlsplit(href)
+        if (
+            parts.scheme == "https"
+            and parts.netloc in PORTAL_HOSTS
+            and re.search(r"\.(?:html?|htm)$", parts.path)
+            and href not in links
+        ):
+            links.append(href)
+        if len(links) >= 3:
+            break
+
+    docs = []
+    for link in links:
+        try:
+            page_html = _fetch_html(link, PORTAL_HOSTS)
+        except (httpx.HTTPError, OSError, ValueError):
+            continue
+        page = BeautifulSoup(page_html, "html.parser")
+        for el in page.select("script,style,form,footer,aside,nav"):
+            el.decompose()
+        body_text = page.get_text(" ", strip=True)[:12000]
+        keys = signature(body_text)
+        title = (page.title.get_text(" ", strip=True) if page.title else "")[:220]
+        if not title or len(keys) < 10:
+            continue
+        docs.append(
+            {
+                "url": link,
+                "title": title,
+                "published": date.today().isoformat(),
+                "checked": date.today().isoformat(),
+                "signature": keys,
+                "publisher": urlsplit(link).netloc,
+                "body_text": body_text,
+                "extracted_accounts": extract(body_text),
+            }
+        )
+    return docs
+
+
 def document(host, post):
     if (
         post["type"] != "post"
@@ -52,7 +134,8 @@ def document(host, post):
     content = BeautifulSoup(post["content"]["rendered"], "html.parser")
     for el in content.select("script,style,form,footer,aside"):
         el.decompose()
-    keys = signature(content.get_text(" ", strip=True)[:12000])
+    body_text = content.get_text(" ", strip=True)[:12000]
+    keys = signature(body_text)
     title = BeautifulSoup(post["title"]["rendered"], "html.parser").get_text(
         " ", strip=True
     )
@@ -65,17 +148,48 @@ def document(host, post):
         "checked": date.today().isoformat(),
         "signature": keys,
         "publisher": host,
+        "body_text": body_text,
+        "extracted_accounts": extract(body_text),
     }
 
 
-def discover(text, ai):
-    """Constrain the search phrase to a short, literal fragment present in the redacted post."""
-    if ai.get("status") != "OK":
+def _to_canonical_bin_pairs(accounts):
+    out = []
+    for bank, number in accounts or []:
+        if not number:
+            continue
+        b_bin = BANKS[bank][0] if bank in BANKS else ""
+        if b_bin:
+            out.append((b_bin, bank, str(number)))
+    return out
+
+
+def match_official_accounts(docs, user_accounts):
+    """Deterministically verify if an official allowlisted document lists all user (bank_bin, stk) pairs."""
+    user_pairs = _to_canonical_bin_pairs(user_accounts)
+    if not docs or not user_pairs:
+        return None, []
+    needed = {(b_bin, stk) for b_bin, _, stk in user_pairs}
+    for doc in docs:
+        doc_accounts = doc.get("extracted_accounts")
+        if doc_accounts is None and doc.get("body_text"):
+            doc_accounts = extract(doc["body_text"])
+        doc_pairs = _to_canonical_bin_pairs(doc_accounts)
+        doc_set = {(b_bin, stk) for b_bin, _, stk in doc_pairs}
+        if needed.issubset(doc_set):
+            matched = [(bank, stk) for _, bank, stk in user_pairs]
+            return doc, matched
+    return None, []
+
+
+def discover(text, ai, extra_queries=None):
+    """Discover and verify posts only on official allowlisted publishers."""
+    if ai.get("status") != "OK" and not extra_queries:
         return [], False
     requests = []
     for item in ai.get("links", [])[:2]:
         parts = urlsplit(item["url"])
-        if parts.netloc in HOSTS and re.fullmatch(r"/[a-z0-9-]+\.html", parts.path):
+        if parts.netloc in WP_HOSTS and re.fullmatch(r"/[a-z0-9-]+\.html", parts.path):
             requests.append((parts.netloc, {"slug": parts.path[1:-5]}, item["url"]))
     term = ai.get("search_phrase", "").strip()
     if (
@@ -84,7 +198,13 @@ def discover(text, ai):
         and all(c.isalpha() or c == " " for c in term)
         and words(term) in words(text)
     ):
-        requests.extend((host, {"search": term}, None) for host in HOSTS)
+        requests.extend((host, {"search": term}, None) for host in WP_HOSTS)
+
+    for q in extra_queries or []:
+        clean_q = (q or "").strip()
+        if 4 <= len(clean_q) <= 64:
+            requests.extend((host, {"search": clean_q}, clean_q) for host in WP_HOSTS)
+
     selected = {}
     failed = False
     query = signature(text)
@@ -92,11 +212,19 @@ def discover(text, ai):
         try:
             for post in fetch_posts(host, params):
                 doc = document(host, post)
-                if not doc or (expected and doc["url"] != expected):
+                if not doc:
                     continue
-                # A search may return unrelated news. Index only a close body match or the
-                # explicit AI selection re-fetched from the official publisher by slug.
-                if expected or (compare(query, doc["signature"]) or 0) >= 45:
+                if expected and expected.startswith("https://"):
+                    if doc["url"] != expected:
+                        continue
+                    selected[doc["url"]] = doc
+                elif (
+                    expected
+                    and any(
+                        str(stk) == expected
+                        for _, stk in doc.get("extracted_accounts") or []
+                    )
+                ) or (compare(query, doc["signature"]) or 0) >= 45:
                     selected[doc["url"]] = doc
         except (
             httpx.HTTPError,
@@ -107,4 +235,14 @@ def discover(text, ai):
             AttributeError,
         ):
             failed = True
+
+    if extra_queries and not selected:
+        for portal_host in ("baochinhphu.vn", "m.mattran.org.vn"):
+            for q in (extra_queries or [])[:2]:
+                try:
+                    for doc in search_portal_articles(portal_host, q):
+                        selected[doc["url"]] = doc
+                except (httpx.HTTPError, OSError, ValueError):
+                    failed = True
+
     return list(selected.values()), failed

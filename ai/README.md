@@ -18,10 +18,13 @@ ai/
 ├── app/
 │   ├── main.py            # FastAPI endpoints (/health, /v1/extract, /v1/analyze-ai, /v1/check)
 │   ├── engine.py          # Chuẩn hóa tiếng Việt, trích STK, bảng NAPAS BIN, giải mã VietQR (CRC-16/TLV), phân tích đối chiếu
-│   ├── ocr.py             # OCR tiếng Việt cục bộ bằng tesserocr (+ pass fallback autocontrast)
-│   ├── similarity.py      # Dấu vân văn bản word_pair_v1 (70% độ bao phủ + 30% cosine nhị phân)
+│   ├── ocr.py             # OCR tiếng Việt 2 tầng: tesserocr (tầng 1) + rapidocr-onnxruntime (tầng 2 fallback)
+│   ├── image_hash.py      # Băm ảnh pHash/dHash và đối chiếu khoảng cách Hamming với verified_campaigns
+│   ├── embeddings.py      # Vector ngữ nghĩa bằng intfloat/multilingual-e5-small
+│   ├── similarity.py      # Hybrid similarity: word_pair_v1 + intfloat/multilingual-e5-small
+│   ├── db_store.py        # Đọc Supabase (official_whitelists, verified_campaigns) & tự lưu bài chính thống đã xác minh
 │   ├── assistant.py       # Che dữ liệu nhạy cảm (redact) và gọi Gemini có kiểm soát schema Pydantic
-│   ├── discovery.py       # Tra cứu bài công bố chính thức (redcross.org.vn, quyhyvong.com)
+│   ├── discovery.py       # Tra cứu & xác minh bài công bố trên nguồn HTTPS chính thống allowlist
 │   ├── article_store.py   # Cache SQLite cục bộ dấu vân bài công khai (data/articles.sqlite3)
 │   └── tessdata/          # Dữ liệu ngôn ngữ vie.traineddata (Apache 2.0)
 ├── data/

@@ -1,7 +1,9 @@
 import binascii
 import io
 import json
+import os
 import re
+import sys
 import unicodedata
 from pathlib import Path
 
@@ -9,6 +11,18 @@ import zxingcpp
 from PIL import Image, ImageOps
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+def in_test_harness() -> bool:
+    """Return True only when invoked by pytest or python -m unittest (not when torch imports unittest)."""
+    main_mod = sys.modules.get("__main__")
+    main_pkg = getattr(main_mod, "__package__", None) or ""
+    main_file = getattr(main_mod, "__file__", None) or ""
+    return (
+        "PYTEST_CURRENT_TEST" in os.environ
+        or main_pkg == "unittest"
+        or main_file.endswith(("unittest\\__main__.py", "unittest/__main__.py"))
+    )
 CAMPAIGNS = json.loads(
     (ROOT / "data/curated/campaigns.json").read_text(encoding="utf8")
 )
@@ -202,7 +216,7 @@ def analyze(text, image=None, *, scanned=None, records=None, similar_id=None):
             next((t for t in group if words(t) in norm), None)
             for group in row["anchors"]
         ]
-        if all(terms):
+        if row.get("anchors") and all(terms):
             matches.append((row, terms))
     row, terms = matches[0] if len(matches) == 1 else (None, [])
     if not matches and similar_id:

@@ -1,10 +1,11 @@
-"""Compare real source text using normalized word pairs. Never use the score as a payment verdict."""
+"""Compare real source text using word pairs + multilingual E5 embeddings. Never use the score as a payment verdict."""
 
 import itertools
 import json
 import math
 from hashlib import blake2b
 
+from . import embeddings
 from .engine import BANK_RE, ROOT, words
 
 SEED = ROOT / "data/curated/fingerprints.json"
@@ -22,7 +23,7 @@ def signature(text):
 
 
 def compare(a, b):
-    # Hybrid containment + binary cosine. Do not score short fragments.
+    # Hybrid lexical containment + binary cosine. Do not score short fragments.
     if min(len(a), len(b)) < 10:
         return None
     hits = len(set(a).intersection(b))
@@ -31,25 +32,61 @@ def compare(a, b):
     )
 
 
-def closest(text, records, campaign=None):
+def closest(text, records, campaign=None, *, use_semantic=None):
     query = signature(text)
-    best = None
+    best_lex = None
     for doc in records:
         if campaign and doc.get("campaign_id") != campaign["id"]:
             continue
-        pct = compare(query, doc["signature"])
+        pct = compare(query, doc.get("signature") or [])
         if pct is None or (not campaign and pct < 40):
             continue
-        if best is None or pct > best["percent"]:
-            best = {
+        if best_lex is None or pct > best_lex["percent"]:
+            best_lex = {
                 "percent": pct,
                 "url": doc["url"],
                 "title": doc["title"],
                 "campaign_id": doc.get("campaign_id"),
                 "method": "word_pair_v1",
-                "checked": doc["checked"],
+                "checked": doc.get("checked"),
             }
-    return best
+
+    sem_enabled = embeddings.is_enabled() if use_semantic is None else use_semantic
+    if not sem_enabled:
+        return best_lex
+
+    sem_match = embeddings.semantic_best(text, records, campaign=campaign)
+    if sem_match is None:
+        return best_lex
+
+    sem_pct, sem_doc = sem_match
+    if best_lex is not None:
+        lex_pct = best_lex["percent"]
+        # Blend lexical and semantic when semantic matches the same doc or exceeds threshold.
+        if sem_doc.get("url") == best_lex["url"] or sem_pct >= 65.0:
+            hybrid_pct = round(0.55 * lex_pct + 0.45 * sem_pct, 1)
+            return {
+                **best_lex,
+                "percent": hybrid_pct,
+                "method": "hybrid_word_pair_e5_v1",
+                "lexical_percent": lex_pct,
+                "semantic_percent": sem_pct,
+            }
+        return best_lex
+
+    sem_threshold = 72.0 if campaign else 79.0
+    if sem_pct >= sem_threshold:
+        return {
+            "percent": sem_pct,
+            "url": sem_doc["url"],
+            "title": sem_doc["title"],
+            "campaign_id": sem_doc.get("campaign_id"),
+            "method": "multilingual_e5_small_v1",
+            "checked": sem_doc.get("checked"),
+            "lexical_percent": None,
+            "semantic_percent": sem_pct,
+        }
+    return None
 
 
 def references():

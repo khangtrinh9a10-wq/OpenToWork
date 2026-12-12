@@ -15,7 +15,7 @@ Tệp này bổ sung quy tắc làm việc chuyên biệt cho module `ai/` (thu�
 2. **QR và OCR là hai bằng chứng độc lập**: Không bao giờ thay thế kết quả giải mã QR (`zxing-cpp` + CRC-16 + TLV) bằng văn bản OCR (`tesserocr`).
 3. **AI không tự nâng cấp kết luận**: `assistant.py` chỉ chạy cho ca `UNVERIFIED` khi `use_ai=true`, phải qua `redact()` trước khi gửi ra ngoài, và mọi đầu ra từ Gemini đều phải qua `Advice` Pydantic schema (không nhận số tài khoản hay URL tự sinh từ model).
 4. **Không tự động đánh giá an toàn/lừa đảo**: Điểm `similarity` (`word_pair_v1`), CRC hợp lệ và gợi ý Gemini đều không đủ để kết luận lừa đảo hoặc bảo đảm an toàn.
-5. **Không phá vỡ hợp đồng API & DB**: Mọi thay đổi schema đầu vào/đầu ra ở `ai/app/main.py` hoặc truy xuất Supabase dùng chung (`official_whitelists`, `verified_campaigns`) phải tuân thủ [CONTRACT.md](../CONTRACT.md) — AI Worker chỉ `SELECT` theo cặp chuỗi `(bank_bin, normalized_stk)`, không ghi đè bảng của Backend và không dùng Supabase thật trong unit test.
+5. **Không phá vỡ hợp đồng API & DB**: Mọi thay đổi schema đầu vào/đầu ra ở `ai/app/main.py` hoặc truy xuất Supabase dùng chung (`official_whitelists`, `verified_campaigns`) phải tuân thủ [CONTRACT.md](../CONTRACT.md) — AI Worker đọc theo cặp chuỗi `(bank_bin, normalized_stk)`, chỉ được phép `INSERT ... ON CONFLICT DO NOTHING` vào `verified_campaigns`/`official_whitelists` khi đã xác minh khớp chính xác tài khoản trên domain HTTPS chính thống allowlist, và tuyệt đối không dùng DB thật trong unit test.
 
 ## 3. Bộ Skills khuyến nghị khi code trong `ai/`
 

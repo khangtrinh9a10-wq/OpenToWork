@@ -9,7 +9,7 @@ Xem thêm quy ước làm việc tại [AGENTS.md](AGENTS.md) và hướng dẫn
 
 | Thành phần | Chủ sở hữu | Trách nhiệm cốt lõi | Ràng buộc an toàn |
 |---|---|---|---|
-| **AI Worker (`ai/`)** | Long | Đọc VietQR (`zxing-cpp` + CRC-16 + TLV), OCR tiếng Việt (`tesserocr`), trích cặp `(ngân hàng, STK)`, tính độ tương đồng văn bản (`word_pair_v1`), gọi Gemini có kiểm soát (`use_ai`) và đối chiếu dữ liệu mẫu cục bộ. | Stateless theo request (trừ cache dấu vân bài công khai `ai/data/articles.sqlite3`). **Không** tự tải URL tùy ý từ người dùng. **Không** giữ quyết định cuối của hệ thống. |
+| **AI Worker (`ai/`)** | Long | Đọc VietQR (`zxing-cpp` + CRC-16 + TLV), OCR tiếng Việt 2 tầng (`tesserocr` + fallback `rapidocr-onnxruntime`), trích cặp `(ngân hàng, STK)`, băm ảnh (`pHash`/`dHash`), so khớp Hybrid (`word_pair_v1` + `intfloat/multilingual-e5-small`), gọi Gemini (`use_ai`) và xác minh trên nguồn HTTPS chính thống. | Đọc DB dùng chung (`SELECT`) và chỉ tự `INSERT ... ON CONFLICT DO NOTHING` khi xác minh khớp tất đạt `(bank_bin, normalized_stk)` trên domain HTTPS chính thống allowlist. **Không** tự tải URL tùy ý từ người dùng. |
 | **Backend (`backend/`)** | Hào | Nhận link/nội dung từ Frontend, tải bài công khai từ domain cho phép, làm sạch/tách text + ảnh, gọi AI Worker qua HTTP nội bộ, đối chiếu với PostgreSQL chính thức và đưa ra phán quyết cuối cùng. | Chỉ Backend giữ khóa/credential dịch vụ công khai. **Không** ghi ảnh riêng, bệnh án, số tài khoản đầy đủ của người dùng hoặc API key vào log/fixture. |
 | **Frontend (`frontend/`)** | Huy | Nhận input từ người dùng (văn bản, link, ảnh/QR), gọi Backend API, hiển thị trạng thái, bằng chứng QR/OCR, độ tương đồng (nếu có), cảnh báo và kiểm tra gợi ý. | Hiển thị đúng ngữ nghĩa từng trường. **Không** diễn giải `similarity.percent` là "xác suất lừa đảo", **không** diễn giải `MATCH` / `ai.status=OK` là bảo đảm an toàn tuyệt đối. |
 
@@ -64,6 +64,7 @@ Dùng để trích xuất đặc trưng thô (STK từ chữ, tài khoản từ 
   "ocr_extracted_text": null,
   "normalized_text": "stk 0011 00 1932418 vcb",
   "word_2grams": ["stk 0011", "0011 00", "00 1932418", "1932418 vcb"],
+  "image_hashes": [{"phash": "8f37...", "dhash": "6c21..."}],
   "warnings": []
 }
 ```
@@ -134,17 +135,21 @@ Endpoint kiểm tra tích hợp một lần trên kho mẫu nội bộ của AI 
   "saved_articles": [],
   "source_error": false,
   "similarity": {
-    "percent": 73.4,
+    "percent": 82.6,
     "url": "https://quyhyvong.com/ung-ho",
     "title": "Quỹ Hy vọng · Hướng dẫn đóng góp",
     "campaign_id": "hope",
-    "method": "word_pair_v1",
+    "method": "hybrid_word_pair_e5_v1",
+    "lexical_percent": 73.4,
+    "semantic_percent": 93.8,
     "checked": "2026-12-12"
   },
+  "image_match": null,
+  "official_discovery": null,
   "ms": 4.2
 }
 ```
-> Trường `ocr_text` (`string`) chỉ xuất hiện trong JSON khi OCR đọc được nội dung từ ảnh.
+> Trường `ocr_text` (`string`) chỉ xuất hiện trong JSON khi OCR đọc được nội dung từ ảnh. Khi ca `UNVERIFIED` được kiểm tra với `use_ai=true`, `official_discovery` chứa `{"verified": bool, "source_url": ..., "source_title": ..., "publisher": ..., "matched_accounts": ..., "persisted_to_db": bool}`. `image_match` chứa kết quả so khớp `pHash`/`dHash` (`{"campaign_id", "campaign_title", "hash_type", "distance", "matched_hash"}`) nếu ảnh trùng với chiến dịch trong DB.
 
 ### 2.5. Mã lỗi HTTP chuẩn của AI Worker
 | HTTP Status | Nguyên nhân |
@@ -186,8 +191,11 @@ Endpoint kiểm tra tích hợp một lần trên kho mẫu nội bộ của AI 
 - `ai.checks` (tối đa 3 mục): `ORGANIZER` (đơn vị đứng ra), `DATES` (thời hạn), `BENEFICIARY` (người nhận), `URGENCY` (thúc giục chuyển gấp), `LOCATION` (địa điểm).
 
 ### 3.4. `similarity`
-- Giá trị có thể là `null` nếu văn bản hoặc nguồn tham chiếu có ít hơn 10 cặp từ khác nhau (`word_pair_v1`).
-- Khi có giá trị: `percent` trong khoảng `0.0`–`100.0` (70% độ bao phủ + 30% cosine nhị phân, bỏ số và tên ngân hàng).
+- Giá trị có thể là `null` nếu văn bản hoặc nguồn tham chiếu quá ngắn.
+- Khi có giá trị: `percent` trong khoảng `0.0`–`100.0`, kèm `method`:
+  - `word_pair_v1`: 70% độ bao phủ + 30% cosine nhị phân cặp từ (bỏ số và tên ngân hàng).
+  - `multilingual_e5_small_v1`: cosine similarity từ mô hình `intfloat/multilingual-e5-small` (bắt ca viết lại/paraphrase).
+  - `hybrid_word_pair_e5_v1`: kết hợp `0.55 * lexical_percent + 0.45 * semantic_percent` và trả thêm hai trường `lexical_percent`, `semantic_percent`.
 - **Quy tắc hiển thị**: Chỉ thể hiện là mức độ giống văn bản tham chiếu, tuyệt đối không ghi "tỷ lệ lừa đảo" hay "độ an toàn".
 
 ---
@@ -227,12 +235,12 @@ Cơ sở dữ liệu PostgreSQL 17 dùng chung giữa **AI Worker (Long)** và *
 
 | Bảng hiện có | Chủ sở hữu DDL & CRUD | Quyền của Backend (Hào) | Quyền của AI Worker (Long) |
 |---|---|---|---|
-| `public.official_whitelists` | Hào (`backend/database/`) | Đọc + Ghi (quản trị whitelist chính thức) | **CHỈ ĐỌC (`SELECT`)** các dòng `is_active = true` |
-| `public.verified_campaigns` | Hào (`backend/database/`) | Đọc + Ghi (quản trị chiến dịch & hash ảnh) | **CHỈ ĐỌC (`SELECT`)** các chiến dịch để đối chiếu nội dung/tài khoản |
+| `public.official_whitelists` | Hào (`backend/database/`) | Đọc + Ghi (quản trị whitelist chính thức) | **Đọc (`SELECT` `is_active = true`)** + chỉ được **`INSERT ... ON CONFLICT DO NOTHING`** khi bài/QR mới được xác minh khớp chính xác `(bank_bin, normalized_stk)` trên domain HTTPS chính thống allowlist |
+| `public.verified_campaigns` | Hào (`backend/database/`) | Đọc + Ghi (quản trị chiến dịch & hash ảnh) | **Đọc (`SELECT` `ACTIVE`/`CLOSED`)** + chỉ được **`INSERT ... ON CONFLICT DO NOTHING`** (`status='ACTIVE'`, `campaign_code='AUTO_...'`) khi xác minh thành công từ nguồn chính thống allowlist |
 | `public.reported_clones` | Hào (`backend/database/`) | Đọc + Ghi (nhận báo cáo trùng/giả mạo) | **Không đọc, không ghi** (Backend tự truy vấn và quyết định rủi ro; tránh AI chạm `reporter_ip_hash`) |
 | `public.scan_audit_logs` | Hào (`backend/database/`) | Đọc + Ghi (ghi log mỗi lần quét đã che dữ liệu) | **Không đọc, không ghi** |
 
-> Nguyên tắc cốt lõi: AI Worker (`ai/`) tuyệt đối **không** thực thi `INSERT / UPDATE / DELETE` hoặc DDL (`CREATE / ALTER / DROP`) lên 4 bảng trên.
+> Nguyên tắc cốt lõi: AI Worker (`ai/`) tuyệt đối **không** thực thi `UPDATE / DELETE` hoặc DDL (`CREATE / ALTER / DROP`) lên 4 bảng trên, và **không** tự ghi vào DB từ nội dung người dùng chưa khớp xác thực trên các domain HTTPS chính thống (`redcross.org.vn`, `quyhyvong.com`, `mattran.org.vn`, `m.mattran.org.vn`, `baochinhphu.vn`).
 
 ### 5.3. Đặc tả schema thực tế trên Supabase
 
@@ -312,7 +320,7 @@ ORDER BY id;
 
 ## 6. Đề xuất Phase 2 (Bản nháp — chưa hiệu lực)
 
-Các trường `pHash` / `dHash` đã có cột `image_phashes`, `image_dhashes` trong `public.verified_campaigns` ở phía DB, nhưng **chưa được đưa vào payload HTTP hiện tại** của AI Worker (`ai/app/main.py`). Tương tự với `amount` (VietQR tag `54`) và trường suy luận mâu thuẫn chi tiết — Long và Hào cần thống nhất trước khi mở rộng endpoint.
+`image_hashes` (`/v1/extract`) và `image_match` (`/v1/check`) đã được AI Worker tích hợp để đối chiếu `image_phashes`/`image_dhashes` trong `public.verified_campaigns`. Các trường còn lại như `amount` (VietQR tag `54`) và trường suy luận mâu thuẫn chi tiết **chưa có trong hợp đồng hiện tại** — Long và Hào cần thống nhất trước khi mở rộng thêm.
 
 ---
 

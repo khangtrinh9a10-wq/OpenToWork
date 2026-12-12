@@ -11,3 +11,7 @@ tesserocr==2.13.0
 pydantic==2.14.4
 psycopg==3.3.10
 psycopg-binary==3.3.10
+sentence-transformers==6.3.0
+imagehash==4.3.2
+rapidocr-onnxruntime==1.4.4
+numpy==2.5.5
