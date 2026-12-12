@@ -12,10 +12,10 @@ import {
 } from "lucide-react";
 import type { RiskStatus, ScanVerifyResponseDto } from "@/lib/schemas";
 import {
-  AI_STATUS_LABELS,
   FLAG_LABELS,
   cn,
   formatIsoDateVi,
+  parseStructuredOcr,
 } from "@/lib/utils";
 import { DiffView } from "./DiffView";
 
@@ -83,6 +83,14 @@ export function ResultCard({
   const verifiedAtFormatted = formatIsoDateVi(verifiedAtRaw);
 
   const canReport = result.risk_status !== "VERIFIED_OFFICIAL";
+  const displayTitle =
+    result.risk_status === "UNVERIFIED" ? "Chưa xác minh" : result.title;
+  const structuredOcr = result.ai_analysis.ocr_extracted_text
+    ? parseStructuredOcr(
+        result.ai_analysis.ocr_extracted_text,
+        result.extracted_accounts
+      )
+    : null;
 
   return (
     <section
@@ -113,7 +121,7 @@ export function ResultCard({
           </div>
 
           <h2 className="text-[18px] font-medium leading-snug text-[#1f1b16] sm:text-[20px]">
-            {result.title}
+            {displayTitle}
           </h2>
 
           {result.risk_status === "VERIFIED_OFFICIAL" && (
@@ -194,25 +202,41 @@ export function ResultCard({
             </div>
           )}
 
-          {result.ai_analysis.ocr_extracted_text && (
-            <details className="rounded-xl border border-[#1f1b16]/10 bg-[#f7f4ee]/60 p-3.5">
-              <summary className="cursor-pointer text-[12px] font-medium text-[#5e554a]">
-                Nội dung đọc được từ ảnh (OCR) để bạn tự đối chiếu
-              </summary>
-              <p className="mt-2 whitespace-pre-wrap text-[13px] leading-relaxed text-[#1f1b16]">
-                {result.ai_analysis.ocr_extracted_text}
-              </p>
-            </details>
-          )}
-
-          {result.ai_analysis.context_reasoning && (
-            <div className="rounded-xl border border-[#1f1b16]/10 bg-[#f7f4ee]/60 p-3.5">
+          {result.ai_analysis.ocr_extracted_text && structuredOcr && (
+            <div className="space-y-3 rounded-xl border border-[#1f1b16]/10 bg-[#f7f4ee]/60 p-4">
               <p className="text-[12px] font-medium text-[#5e554a]">
-                Nhận định ngữ cảnh ({AI_STATUS_LABELS[result.ai_analysis.ai_status]})
+                Thông tin đọc được từ ảnh (OCR)
               </p>
-              <p className="mt-1 text-[13px] leading-relaxed text-[#1f1b16]">
-                {result.ai_analysis.context_reasoning}
-              </p>
+
+              <dl className="divide-y divide-[#1f1b16]/10 rounded-lg border border-[#1f1b16]/10 bg-[#fdfbf7] text-[13px]">
+                <div className="flex flex-col gap-0.5 px-3.5 py-2.5 sm:flex-row sm:items-center sm:justify-between sm:gap-4">
+                  <dt className="text-[#7b7266]">Ngân hàng / Ví điện tử</dt>
+                  <dd className="font-medium text-[#1f1b16]">
+                    {structuredOcr.provider || "Chưa nhận diện rõ"}
+                  </dd>
+                </div>
+                <div className="flex flex-col gap-0.5 px-3.5 py-2.5 sm:flex-row sm:items-center sm:justify-between sm:gap-4">
+                  <dt className="text-[#7b7266]">Tên tài khoản</dt>
+                  <dd className="font-medium text-[#1f1b16]">
+                    {structuredOcr.accountName || "Chưa nhận diện rõ"}
+                  </dd>
+                </div>
+                <div className="flex flex-col gap-0.5 px-3.5 py-2.5 sm:flex-row sm:items-center sm:justify-between sm:gap-4">
+                  <dt className="text-[#7b7266]">Số tài khoản</dt>
+                  <dd className="break-all font-mono font-medium text-[#1f1b16] tabular-nums">
+                    {structuredOcr.accountNumber || "Chưa nhận diện rõ"}
+                  </dd>
+                </div>
+              </dl>
+
+              <details className="text-[12px] text-[#7b7266]">
+                <summary className="cursor-pointer hover:text-[#1f1b16]">
+                  Xem văn bản OCR gốc
+                </summary>
+                <p className="mt-2 whitespace-pre-wrap rounded-lg border border-[#1f1b16]/10 bg-[#fdfbf7] p-2.5 font-mono text-[12px] leading-relaxed text-[#5e554a]">
+                  {result.ai_analysis.ocr_extracted_text}
+                </p>
+              </details>
             </div>
           )}
         </div>
@@ -323,9 +347,32 @@ export function ResultCard({
           <p className="text-[12px] font-medium text-[#5e554a]">
             Hành động an toàn tiếp theo
           </p>
-          <p className="mt-1 text-[14px] leading-relaxed text-[#1f1b16]">
-            {result.recommended_action}
-          </p>
+          {result.risk_status === "UNVERIFIED" ? (
+            <ul className="mt-2 space-y-1.5 text-[14px] leading-relaxed text-[#1f1b16]">
+              <li className="flex items-start gap-2">
+                <span className="mt-2 h-1.5 w-1.5 shrink-0 rounded-full bg-[#5e554a]" />
+                <span>
+                  Tự xác minh nhân thân người kêu gọi, liên hệ trực tiếp đến tổ chức từ thiện hoặc chính quyền địa phương tại đó trước khi ủng hộ.
+                </span>
+              </li>
+              <li className="flex items-start gap-2">
+                <span className="mt-2 h-1.5 w-1.5 shrink-0 rounded-full bg-[#5e554a]" />
+                <span>
+                  Chỉ chuyển khoản qua các kênh chính thống, tài khoản thiện nguyện minh bạch đã được xác thực.
+                </span>
+              </li>
+              <li className="flex items-start gap-2">
+                <span className="mt-2 h-1.5 w-1.5 shrink-0 rounded-full bg-[#5e554a]" />
+                <span>
+                  Tuyệt đối không bấm vào đường link lạ hoặc cung cấp mã OTP, thông tin bảo mật ngân hàng.
+                </span>
+              </li>
+            </ul>
+          ) : (
+            <p className="mt-1 text-[14px] leading-relaxed text-[#1f1b16]">
+              {result.recommended_action}
+            </p>
+          )}
         </div>
 
         {/* Phần 3: Giới hạn kết quả (limitation_note) + Nút báo cáo cộng đồng */}
