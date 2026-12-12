@@ -1,6 +1,8 @@
 package com.donateguard.url;
 
 import com.donateguard.url.BankBinRegistry.BankInfo;
+import com.donateguard.url.DonationPageParser.CardQrTarget;
+import com.donateguard.url.DonationPageParser.Page;
 import com.donateguard.url.ThienNguyenParser.StructuredAccount;
 import java.net.URI;
 import java.util.ArrayList;
@@ -18,24 +20,6 @@ public final class QuyHyVongParser {
 
     private static final Pattern SUPPORTED_PATH_PATTERN = Pattern.compile("^/ung-ho/?$", Pattern.CASE_INSENSITIVE);
 
-    public record CardQrTarget(
-            int cardIndex,
-            String bankBin,
-            String bankName,
-            String normalizedStk,
-            String accountHolder,
-            String qrImageUrl,
-            String missingQrReason) {}
-
-    public record ParsedQuyHyVong(
-            String title,
-            String extractedText,
-            List<StructuredAccount> structuredAccounts,
-            List<CardQrTarget> cardTargets,
-            int totalCards,
-            int cardsWithoutQr,
-            List<String> warnings) {}
-
     private QuyHyVongParser() {}
 
     public static boolean supports(URI uri) {
@@ -50,7 +34,7 @@ public final class QuyHyVongParser {
         return SUPPORTED_PATH_PATTERN.matcher(path).matches();
     }
 
-    public static ParsedQuyHyVong parse(String html, URI baseUri, UrlSecurityPolicy securityPolicy) {
+    public static Page parse(String html, URI baseUri, UrlSecurityPolicy securityPolicy) {
         Document doc = Jsoup.parse(html, baseUri.toASCIIString());
         String title = GenericArticleParser.extractTitle(doc);
 
@@ -151,7 +135,7 @@ public final class QuyHyVongParser {
             extractedText = extractedText.substring(0, GenericArticleParser.MAX_WORKER_TEXT_CHARS);
         }
 
-        return new ParsedQuyHyVong(
+        return new Page(
                 title,
                 extractedText,
                 List.copyOf(structuredAccounts),

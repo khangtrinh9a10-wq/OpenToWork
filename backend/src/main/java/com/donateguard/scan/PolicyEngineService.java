@@ -282,7 +282,8 @@ public class PolicyEngineService {
         long deadlineNanos = startNanos + MULTI_URL_DEADLINE_MS * 1_000_000L;
         CacheSnapshot snapshot = cacheService.getSnapshot();
 
-        List<IngestedArticle> ingestedArticles = ingestUrlsConcurrently(requestedUrls, deadlineNanos, preWarnings);
+        List<IngestedArticle> ingestedArticles = new ArrayList<>(
+                ingestUrlsConcurrently(requestedUrls, deadlineNanos, preWarnings));
 
         // Handle URL-only failure cleanly without calling AI Worker with empty payload
         if (!hasUserEvidenceInput
@@ -349,18 +350,26 @@ public class PolicyEngineService {
 
         // Pass 1B: Per-article extraction (strictly separated per URL source)
         List<ExtractResponse> articleExtracts = new ArrayList<>(ingestedArticles.size());
-        for (IngestedArticle art : ingestedArticles) {
+        for (int i = 0; i < ingestedArticles.size(); i++) {
+            IngestedArticle art = ingestedArticles.get(i);
             boolean shouldExtractArticle = art.hasExtractableData()
                     && ((art.articleText() != null && !art.articleText().isBlank())
                             || (art.vietQrPayload() != null && !art.vietQrPayload().isBlank())
                             || !art.articleImages().isEmpty());
             if (shouldExtractArticle) {
                 boolean needOcr = !art.skipOcrForArticleImages() && !art.articleImages().isEmpty();
-                articleExtracts.add(aiWorkerClient.extractFromBytes(
+                ExtractResponse extracted = aiWorkerClient.extractFromBytes(
                         art.articleText(),
                         art.vietQrPayload(),
                         art.articleImages(),
-                        needOcr));
+                        needOcr);
+                articleExtracts.add(extracted);
+                // A downloaded image can yield zero observations. Do not let the other cards
+                // turn that incomplete scan into a verified result.
+                long missing = art.cardQrLinkages().stream().filter(link ->
+                        extracted.safeQrObservations().stream().noneMatch(obs ->
+                                obs.fileIndex() != null && obs.fileIndex() == link.fileIndex())).count();
+                if (missing > 0) ingestedArticles.set(i, art.withUndecodedCards(missing));
             } else {
                 articleExtracts.add(emptyExtractResponse());
             }

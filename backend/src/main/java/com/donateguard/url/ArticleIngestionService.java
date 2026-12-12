@@ -2,8 +2,8 @@ package com.donateguard.url;
 
 import com.donateguard.scan.AiWorkerClient.ImagePayload;
 import com.donateguard.url.GenericArticleParser.ParsedArticle;
-import com.donateguard.url.QuyHyVongParser.CardQrTarget;
-import com.donateguard.url.QuyHyVongParser.ParsedQuyHyVong;
+import com.donateguard.url.DonationPageParser.CardQrTarget;
+import com.donateguard.url.DonationPageParser.Page;
 import com.donateguard.url.SafeHttpFetcher.FetchResult;
 import com.donateguard.url.ThienNguyenParser.ParsedThienNguyen;
 import com.donateguard.url.ThienNguyenParser.StructuredAccount;
@@ -104,6 +104,20 @@ public class ArticleIngestionService {
                     || (structuredAccounts != null && !structuredAccounts.isEmpty())
                     || (articleImages != null && !articleImages.isEmpty());
         }
+
+        public IngestedArticle withUndecodedCards(long missing) {
+            if (missing == 0) return this;
+            var reasons = new ArrayList<>(unprocessedReasons);
+            String message = "Có " + missing + " ảnh QR đã tải nhưng chưa giải mã được.";
+            reasons.add(message);
+            var notices = new ArrayList<>(warnings);
+            notices.add(message);
+            return new IngestedArticle("PARTIAL", domain, displayUrl, title, fetchedAt, "PARTIAL",
+                    targetAmount, pageCampaignStatus, holderNameFromText, holderNameFromStructured,
+                    articleText, vietQrPayload, structuredAccounts, structuredConflict, articleImages,
+                    List.copyOf(notices), imagesFoundCount, imagesProcessedCount, imagesSkippedCount,
+                    skipOcrForArticleImages, cardQrLinkages, List.copyOf(reasons));
+        }
     }
 
     private final UrlSecurityPolicy securityPolicy;
@@ -182,19 +196,19 @@ public class ArticleIngestionService {
                     unprocessed);
         }
 
-        if (QuyHyVongParser.supports(canonicalUri)) {
-            ParsedQuyHyVong qhv = QuyHyVongParser.parse(html, canonicalUri, securityPolicy);
-            List<String> warnings = new ArrayList<>(qhv.warnings());
-            List<String> unprocessedReasons = new ArrayList<>();
+        Page donation = DonationPageParser.parse(html, canonicalUri, securityPolicy);
+        if (donation != null) {
+            List<String> warnings = new ArrayList<>(donation.warnings());
+            List<String> unprocessedReasons = new ArrayList<>(warnings);
             List<ImagePayload> downloadedImages = new ArrayList<>();
             List<CardQrLinkage> linkages = new ArrayList<>();
             int imageLimit = Math.max(0, Math.min(9, maxArticleImages));
             int foundQrUrls = 0;
             int skippedImages = 0;
 
-            for (CardQrTarget target : qhv.cardTargets()) {
+            for (CardQrTarget target : donation.cardTargets()) {
                 if (target.missingQrReason() != null) {
-                    unprocessedReasons.add(target.missingQrReason());
+                    if (!unprocessedReasons.contains(target.missingQrReason())) unprocessedReasons.add(target.missingQrReason());
                     continue;
                 }
                 foundQrUrls++;
@@ -221,6 +235,12 @@ public class ArticleIngestionService {
                     continue;
                 }
                 String imgCt = normalizeImageContentType(imgFetch.contentType());
+                byte[] pixels = imgFetch.body();
+                if ("img.vietqr.io".equals(imgFetch.finalDomain())
+                        && "image/svg+xml".equalsIgnoreCase(String.valueOf(imgFetch.contentType()).split(";")[0].trim())) {
+                    pixels = VietQrGrid.asPng(pixels);
+                    if (pixels != null) imgCt = "image/png";
+                }
                 if (imgCt == null) {
                     skippedImages++;
                     String reason = "Thẻ #" + (target.cardIndex() + 1) + ": định dạng ảnh QR không được hỗ trợ.";
@@ -229,7 +249,7 @@ public class ArticleIngestionService {
                     continue;
                 }
                 int fileIdx = downloadedImages.size();
-                downloadedImages.add(new ImagePayload("qhv_qr_" + (fileIdx + 1), imgCt, imgFetch.body()));
+                downloadedImages.add(new ImagePayload("donation_qr_" + (fileIdx + 1), imgCt, pixels));
                 if (target.bankBin() != null && target.normalizedStk() != null) {
                     linkages.add(new CardQrLinkage(
                             fileIdx,
@@ -240,13 +260,13 @@ public class ArticleIngestionService {
                 }
             }
 
-            boolean hasAnyPartial = qhv.totalCards() == 0
-                    || qhv.cardsWithoutQr() > 0
+            boolean hasAnyPartial = donation.totalCards() == 0
+                    || donation.cardsWithoutQr() > 0
                     || skippedImages > 0
                     || !unprocessedReasons.isEmpty();
             String completeness = hasAnyPartial ? "PARTIAL" : "COMPLETE";
             String fetchStatus = "PARTIAL".equals(completeness) ? "PARTIAL" : "SUCCESS";
-            String holderFromStructured = qhv.structuredAccounts().stream()
+            String holderFromStructured = donation.structuredAccounts().stream()
                     .map(StructuredAccount::accountHolder)
                     .filter(h -> h != null && !h.isBlank())
                     .findFirst()
@@ -256,16 +276,16 @@ public class ArticleIngestionService {
                     fetchStatus,
                     pageFetch.finalDomain(),
                     pageFetch.finalUrl(),
-                    qhv.title(),
+                    donation.title(),
                     now,
                     completeness,
                     null,
                     null,
-                    ThienNguyenParser.extractHolderFromText(qhv.extractedText()),
+                    ThienNguyenParser.extractHolderFromText(donation.extractedText()),
                     holderFromStructured,
-                    qhv.extractedText(),
+                    donation.extractedText(),
                     null,
-                    qhv.structuredAccounts(),
+                    donation.structuredAccounts(),
                     false,
                     List.copyOf(downloadedImages),
                     List.copyOf(warnings),

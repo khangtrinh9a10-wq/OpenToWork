@@ -177,6 +177,26 @@ class MultiUrlAndQuyHyVongTest {
     }
 
     @Test
+    void oneSilentDecodeFailurePreventsVerification() {
+        String page = "https://quybongsen.org/dong-gop/1/";
+        String image = "https://img.vietqr.io/image/970422-1304-demo.jpg";
+        String second = "https://img.vietqr.io/image/970422-0000-demo.jpg";
+        fakeResponses.put(page, htmlOk("<title>Quỹ thử</title><div class='entry-content'><img src='"
+                + image + "'><img src='" + second + "'></div>"));
+        for (String src : List.of(image, second)) {
+            fakeResponses.put(src, new RawHttpResponse(200, "image/png", null, null, new byte[] {1}));
+        }
+        when(aiWorkerClient.extractFromBytes(anyString(), any(), anyList(), anyBoolean()))
+                .thenReturn(new ExtractResponse(List.of(new QrResultDto("q", true, "970422", "MB",
+                        "1304", "QRIBFTTA", null)), List.of(), List.of(), List.of(), "", List.of(),
+                        List.of(), null, List.of(), List.of(), List.of(obs(0, "970422", "MB", "1304"))));
+        var result = policyEngineService.verifyMulti(null, List.of(page), List.of(), List.of(), false, true);
+        assertThat(result.extractedAccounts()).hasSize(1);
+        assertThat(result.riskStatus()).isEqualTo(RiskStatus.UNVERIFIED);
+        assertThat(result.coverage().hasUnprocessedSources()).isTrue();
+    }
+
+    @Test
     void u05_quyHyVongParserReads8CardsAnd7QrImagesWithoutFalseNoAccountOrFalseGreen() {
         String qhvUrl = "https://quyhyvong.com/ung-ho";
         fakeResponses.put(qhvUrl, htmlOk(syntheticQuyHyVongHtml()));
