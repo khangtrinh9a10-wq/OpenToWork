@@ -15,7 +15,7 @@ Tệp này bổ sung quy tắc làm việc chuyên biệt cho module `ai/` (thu�
 2. **QR và OCR là hai bằng chứng độc lập**: Không bao giờ thay thế kết quả giải mã QR (`zxing-cpp` + CRC-16 + TLV) bằng văn bản OCR (`tesserocr`).
 3. **AI không tự nâng cấp kết luận**: `assistant.py` chỉ chạy cho ca `UNVERIFIED` khi `use_ai=true`, phải qua `redact()` trước khi gửi ra ngoài, và mọi đầu ra từ Gemini đều phải qua `Advice` Pydantic schema (không nhận số tài khoản hay URL tự sinh từ model).
 4. **Không tự động đánh giá an toàn/lừa đảo**: Điểm `similarity` (`word_pair_v1`), CRC hợp lệ và gợi ý Gemini đều không đủ để kết luận lừa đảo hoặc bảo đảm an toàn.
-5. **Không phá vỡ hợp đồng API**: Mọi thay đổi schema đầu vào/đầu ra ở `ai/app/main.py` phải được cập nhật vào [CONTRACT.md](../CONTRACT.md) và trao đổi trước với Hào (`backend/`) và Huy (`frontend/`).
+5. **Không phá vỡ hợp đồng API & DB**: Mọi thay đổi schema đầu vào/đầu ra ở `ai/app/main.py` hoặc truy xuất Supabase dùng chung (`official_whitelists`, `verified_campaigns`) phải tuân thủ [CONTRACT.md](../CONTRACT.md) — AI Worker chỉ `SELECT` theo cặp chuỗi `(bank_bin, normalized_stk)`, không ghi đè bảng của Backend và không dùng Supabase thật trong unit test.
 
 ## 3. Bộ Skills khuyến nghị khi code trong `ai/`
 
@@ -41,7 +41,7 @@ Chạy từ thư mục `D:\OpenToWork\ai`:
 .\.venv\Scripts\python.exe -m pytest -q
 ```
 
-Chạy server cục bộ để kiểm thử tích hợp:
+Chạy server cục bộ để kiểm thử tích hợp (nhớ **tắt tiến trình chạy thử ngay sau khi kiểm tra xong** để không để sót server chạy ngầm):
 
 ```powershell
 .\.venv\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8000 --no-access-log

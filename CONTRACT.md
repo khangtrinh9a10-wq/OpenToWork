@@ -207,19 +207,122 @@ Endpoint kiểm tra tích hợp một lần trên kho mẫu nội bộ của AI 
 
 ---
 
-## 5. Đề xuất Phase 2 (Bản nháp — chưa hiệu lực)
+## 5. Hợp đồng truy xuất Database chung (Supabase PostgreSQL — Long ↔ Hào)
 
-Các trường từng được nhắc trong tài liệu ý tưởng như `pHash`, `dHash`, `amount` (số tiền từ VietQR tag `54`), và trường suy luận mâu thuẫn chi tiết **chưa có trong hợp đồng hiện tại** của AI Worker. Mọi bổ sung mới cần Long và Hào thống nhất trước khi sửa mã.
+Cơ sở dữ liệu PostgreSQL 17 dùng chung giữa **AI Worker (Long)** và **Backend (Hào)** được lưu trữ trên Supabase (`public` schema).
+
+### 5.1. Kết nối, Pooler & An toàn
+- **Chuỗi kết nối mẫu (Supabase Shared Session Pooler, port `5432`, SSL bắt buộc)**:
+  ```text
+  DATABASE_URL=postgresql://postgres.<project-ref>:<DB_PASSWORD>@aws-1-ap-northeast-1.pooler.supabase.com:5432/postgres?sslmode=require
+  ```
+- **Quy tắc bảo mật**:
+  - `DATABASE_URL` chứa mật khẩu thật **chỉ** đặt trong `.env` ở gốc (đã được `.gitignore` loại trừ) hoặc Secret Manager khi deploy. Tuyệt đối không commit, không đưa vào fixture/log hay tài liệu.
+- **Tham số pool & timeout khuyến nghị (`psycopg` 3.x)**:
+  - `connect_timeout=3` (giây), `options="-c statement_timeout=3000"` (3.000 ms).
+  - Giới hạn kết nối nhỏ vì dùng Shared Pooler: tối đa `max_size <= 5` cho AI Worker (`ai/`) và `<= 10` cho Backend (`backend/`).
+  - Nếu về sau chuyển sang Transaction Pooler (port `6543`), bắt buộc tắt prepared statements (`prepare_threshold=None` trong `psycopg`).
+
+### 5.2. Ma trận phân quyền truy xuất bảng (`public`)
+
+| Bảng hiện có | Chủ sở hữu DDL & CRUD | Quyền của Backend (Hào) | Quyền của AI Worker (Long) |
+|---|---|---|---|
+| `public.official_whitelists` | Hào (`backend/database/`) | Đọc + Ghi (quản trị whitelist chính thức) | **CHỈ ĐỌC (`SELECT`)** các dòng `is_active = true` |
+| `public.verified_campaigns` | Hào (`backend/database/`) | Đọc + Ghi (quản trị chiến dịch & hash ảnh) | **CHỈ ĐỌC (`SELECT`)** các chiến dịch để đối chiếu nội dung/tài khoản |
+| `public.reported_clones` | Hào (`backend/database/`) | Đọc + Ghi (nhận báo cáo trùng/giả mạo) | **Không đọc, không ghi** (Backend tự truy vấn và quyết định rủi ro; tránh AI chạm `reporter_ip_hash`) |
+| `public.scan_audit_logs` | Hào (`backend/database/`) | Đọc + Ghi (ghi log mỗi lần quét đã che dữ liệu) | **Không đọc, không ghi** |
+
+> Nguyên tắc cốt lõi: AI Worker (`ai/`) tuyệt đối **không** thực thi `INSERT / UPDATE / DELETE` hoặc DDL (`CREATE / ALTER / DROP`) lên 4 bảng trên.
+
+### 5.3. Đặc tả schema thực tế trên Supabase
+
+#### A. `public.official_whitelists` (danh sách cặp Ngân hàng – STK chính thức)
+| Cột | Kiểu | Nullable / Default | Ghi chú & Ràng buộc |
+|---|---|---|---|
+| `id` | `bigint` | `NOT NULL`, `nextval(...)` | `PRIMARY KEY` |
+| `organization_id` | `character varying` | `NOT NULL` | Mã tổ chức chuẩn (vd `"MTTQ_VN"`); partial index `idx_official_whitelists_org` (`WHERE is_active = true`) |
+| `organization_name` | `character varying` | `NOT NULL` | Tên tổ chức (vd `"Ủy ban Trung ương MTTQ Việt Nam"`) |
+| `bank_bin` | `character varying` | `NOT NULL` | Mã BIN NAPAS 6 số dạng chuỗi (vd `"970436"`) |
+| `bank_name` | `character varying` | `NOT NULL` | Tên ngân hàng hiển thị |
+| `normalized_stk` | `character varying` | `NOT NULL` | **Bắt buộc giữ số `0` đầu** (vd `"0011001932418"`); partial index `idx_official_whitelists_stk` (`WHERE is_active = true`) |
+| `account_holder` | `character varying` | `NOT NULL` | Tên chủ tài khoản chính thức |
+| `source_url` | `text` | `NOT NULL` | URL công bố chính thức |
+| `verified_at` | `timestamp with time zone` | `NOT NULL`, `now()` | Thời điểm xác minh |
+| `is_active` | `boolean` | `NOT NULL`, `true` | Chỉ đối chiếu khi `is_active = true` |
+- **Unique constraint**: `uq_official_whitelists_bank_stk (bank_bin, normalized_stk)`.
+
+#### B. `public.verified_campaigns` (chiến dịch đã xác minh)
+| Cột | Kiểu | Nullable / Default | Ghi chú & Ràng buộc |
+|---|---|---|---|
+| `id` | `bigint` | `NOT NULL`, `nextval(...)` | `PRIMARY KEY` |
+| `campaign_code` | `character varying` | `NOT NULL` | `UNIQUE` (`verified_campaigns_campaign_code_key`, vd `"CAMP_2026_001"`) |
+| `title` | `character varying` | `NOT NULL` | Tiêu đề chiến dịch |
+| `normalized_content` | `text` | `NOT NULL` | Văn bản đã chuẩn hóa dùng để so khớp nội dung |
+| `source_name` | `character varying` | `NOT NULL` | Tên đơn vị/nguồn công bố |
+| `source_url` | `text` | `NOT NULL` | URL nguồn chính thức |
+| `verified_accounts` | `jsonb` | `NOT NULL`, `'[]'::jsonb` | Mảng object `[{"bank_bin", "bank_name", "account_holder", "normalized_stk"}]` |
+| `image_phashes` | `jsonb` | `NOT NULL`, `'[]'::jsonb` | Danh sách pHash ảnh chiến dịch (nếu có) |
+| `image_dhashes` | `jsonb` | `NOT NULL`, `'[]'::jsonb` | Danh sách dHash ảnh chiến dịch (nếu có) |
+| `verified_at` | `timestamp with time zone` | `NOT NULL`, `now()` | Thời điểm xác minh |
+| `status` | `character varying` | `NOT NULL`, `'ACTIVE'` | Index `idx_verified_campaigns_status` (vd `'ACTIVE'`, `'CLOSED'`) |
+
+#### C. `public.reported_clones` & `public.scan_audit_logs` (thuộc riêng Backend Hào)
+- `public.reported_clones`: `id (bigint PK)`, `bank_bin (varchar NULL)`, `normalized_stk (varchar NOT NULL)`, `suspect_url (text NULL)`, `reason (text NOT NULL)`, `reporter_ip_hash (varchar NOT NULL)`, `matched_campaign_id (bigint NULL FK -> verified_campaigns.id)`, `review_status (varchar NOT NULL DEFAULT 'PENDING_REVIEW')`, `created_at (timestamptz NOT NULL DEFAULT now())`.
+- `public.scan_audit_logs`: `id (uuid PK)`, `redacted_text_snippet (text NULL)`, `extracted_stks_masked (jsonb NOT NULL DEFAULT '[]'::jsonb)`, `risk_status (varchar NOT NULL)`, `flags (jsonb NOT NULL DEFAULT '[]'::jsonb)`, `matched_campaign_id (bigint NULL FK -> verified_campaigns.id)`, `ai_status (varchar NOT NULL)`, `layer1_latency_ms (integer NOT NULL)`, `total_latency_ms (integer NOT NULL)`, `created_at (timestamptz NOT NULL DEFAULT now())`.
+  - **Quy tắc riêng tư**: chỉ lưu snippet đã che dữ liệu nhạy cảm và STK đã mask (`extracted_stks_masked`), tuyệt đối không ghi ảnh riêng hay bệnh án người dùng.
+
+### 5.4. Quy tắc khớp khóa chuẩn giữa AI (`ai/`) và Database (`backend/`)
+
+1. **Khóa đối chiếu bắt buộc là cặp chuỗi `(bank_bin, normalized_stk)`**:
+   - Luôn giữ nguyên số `0` ở đầu của `normalized_stk` (ví dụ `"0011001932418"`).
+   - **Không đối chiếu theo `bank_name`**: trong dữ liệu thực tế có thể khác cách đặt tên (ví dụ DB lưu `"MB Bank"` còn AI Worker chuẩn hóa `"MB"`), trong khi mã NAPAS `bank_bin` (`"970422"`) là duy nhất và đồng nhất.
+2. **Xác định `bank_mismatch`**:
+   - Nếu `normalized_stk` trùng với một dòng `is_active = true` trong `official_whitelists` nhưng `bank_bin` trích từ bài/QR khác `bank_bin` của dòng đó → gắn cờ `bank_mismatch = true` và khuyến cáo tạm dừng chuyển tiền để xác minh.
+3. **Trạng thái chiến dịch (`status = 'CLOSED'`)**:
+   - Chiến dịch đã đóng (`CLOSED`) vẫn có thể giữ để nhận diện chiến dịch lịch sử, nhưng Backend cần cảnh báo rõ thời hạn chiến dịch đã kết thúc khi trả kết quả cho Frontend.
+
+### 5.5. Mẫu truy vấn SQL Read-Only chuẩn cho AI Worker (`ai/`)
+
+Tất cả truy vấn bắt buộc dùng parameterized query (`%s`), không nối chuỗi SQL:
+
+```sql
+-- 1) Tra cứu cặp (bank_bin, normalized_stk) hoặc kiểm tra trùng STK khác BIN
+SELECT id, organization_id, organization_name, bank_bin, bank_name,
+       normalized_stk, account_holder, source_url, verified_at
+FROM public.official_whitelists
+WHERE is_active = true
+  AND normalized_stk = %s;
+
+-- 2) Tải danh sách chiến dịch đã xác minh để so khớp nội dung & tài khoản
+SELECT id, campaign_code, title, normalized_content, source_name,
+       source_url, verified_accounts, image_phashes, image_dhashes,
+       verified_at, status
+FROM public.verified_campaigns
+WHERE status IN ('ACTIVE', 'CLOSED')
+ORDER BY id;
+```
+
+### 5.6. Cache bài báo tự khám phá (`ai_discovered_articles`) & Quy tắc Fallback / Test
+- Hiện tại schema `public` chưa có bảng riêng cho dấu vân bài báo công khai do Gemini tự tìm (`redcross.org.vn`, `quyhyvong.com`); AI Worker vẫn lưu cục bộ tại `ai/data/articles.sqlite3`.
+- Nếu triển khai nhiều instance cần đồng bộ cache bài công khai, Hào có thể bổ sung migration bảng `public.ai_discovered_articles` (`url TEXT PK, publisher TEXT NOT NULL, title TEXT NOT NULL, published_date DATE NOT NULL, checked_date DATE NOT NULL, method TEXT NOT NULL DEFAULT 'word_pair_v1', signature JSONB NOT NULL`) tách biệt hoàn toàn khỏi `official_whitelists` và `verified_campaigns`.
+- **Fallback khi mất kết nối DB**: nếu `DATABASE_URL` trống hoặc Supabase tạm thời gián đoạn, AI Worker tự fallback về kho mẫu `ai/data/curated/` và cache SQLite cục bộ — không làm sập endpoint `/v1/extract` và `/v1/check`.
+- **Kiểm thử tự động**: `unittest` và `pytest` tuyệt đối **không** kết nối vào Supabase thật (luôn dùng fixture/mock hoặc SQLite tạm).
 
 ---
 
-## 6. Đầu việc bàn giao cho đồng đội
+## 6. Đề xuất Phase 2 (Bản nháp — chưa hiệu lực)
 
-- **Hào (`backend/`, `contracts/`, `api-spec.md`)**:
-  - Đồng bộ schema Section 2 và Section 3 vào `backend/` và `contracts/` khi triển khai API công khai.
-  - Xác nhận đúng tên field multipart: `/v1/extract` dùng `images` (lặp tối đa 3), `/v1/check` dùng `image` (đơn).
-  - Thực thi che dữ liệu cá nhân (`redacted_text`) ở Backend trước khi gọi `/v1/analyze-ai` với `use_ai=true`.
+Các trường `pHash` / `dHash` đã có cột `image_phashes`, `image_dhashes` trong `public.verified_campaigns` ở phía DB, nhưng **chưa được đưa vào payload HTTP hiện tại** của AI Worker (`ai/app/main.py`). Tương tự với `amount` (VietQR tag `54`) và trường suy luận mâu thuẫn chi tiết — Long và Hào cần thống nhất trước khi mở rộng endpoint.
+
+---
+
+## 7. Đầu việc bàn giao cho đồng đội
+
+- **Hào (`backend/`, `backend/database/`, `contracts/`, `api-spec.md`)**:
+  - Lưu script migration SQL khớp 4 bảng hiện có vào `backend/database/` để cả nhóm theo dõi phiên bản.
+  - Đồng bộ chuẩn khóa `(bank_bin, normalized_stk)` dạng chuỗi và schema Section 2–5 vào `contracts/` và `api-spec.md`.
+  - Xác nhận đúng tên field multipart: `/v1/extract` dùng `images` (lặp tối đa 3), `/v1/check` dùng `image` (đơn); che dữ liệu cá nhân (`redacted_text`) trước khi gọi `/v1/analyze-ai`.
 - **Huy (`frontend/`)**:
-  - Render `normalized_stk` nguyên chuỗi (giữ số `0` đầu), tách biệt rõ bằng chứng từ chữ/OCR và bằng chứng từ VietQR, hiển thị đầy đủ `warnings` và disclaimer không phải khuyến nghị chuyển tiền.
+  - Render `normalized_stk` nguyên chuỗi (giữ số `0` đầu), phân biệt chiến dịch `ACTIVE` vs `CLOSED`, tách biệt bằng chứng chữ/OCR và VietQR, hiển thị đầy đủ `warnings`.
 - **Khang (`infra/`, `tests/e2e/`, QA)**:
-  - Cấu hình biến môi trường từ `.env.example` ở gốc và viết kiểm thử tích hợp/E2E dựa trên các ca mẫu trong `ai/tests/`.
+  - Cấu hình biến môi trường từ `.env.example` ở gốc (bảo mật `DATABASE_URL`, `GEMINI_API_KEY`) và viết kiểm thử tích hợp/E2E dùng môi trường thử nghiệm riêng (không ghi vào dữ liệu thật trên Supabase).
