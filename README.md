@@ -4,40 +4,96 @@ Hệ thống hỗ trợ xác minh thông tin kêu gọi quyên góp tại Việt
 
 ---
 
-## 1. Chạy toàn bộ dự án chỉ bằng 1 lệnh (`app.py`)
+## 1. Yêu cầu cài sẵn trên máy
 
-Từ thư mục gốc `OpenToWork/`, tệp [app.py](app.py) sẽ tự nạp `.env` (nếu có), tự khởi tạo `ai/.venv` / `frontend/node_modules` khi thiếu, tự tìm JDK 25 và khởi chạy đồng thời cả 3 dịch vụ:
+Trước khi chạy dự án, máy cần cài đủ 4 công cụ sau:
+
+| Công cụ | Phiên bản yêu cầu | Lệnh kiểm tra | Cài nhanh trên Windows (PowerShell) |
+|---|---|---|---|
+| **Python** | `3.10` – `3.12` | `python --version` | `winget install Python.Python.3.12` |
+| **JDK** | `25` trở lên | `java -version` | `winget install EclipseAdoptium.Temurin.25.JDK` |
+| **Node.js & npm** | Node `>= 20` | `node -v` và `npm -v` | `winget install OpenJS.NodeJS.LTS` |
+| **Git** | Bất kỳ | `git --version` | `winget install Git.Git` |
+
+> **macOS / Linux:** có thể cài qua Homebrew (`brew install python@3.12 openjdk@25 node git`) hoặc package manager của hệ điều hành. Đảm bảo `JAVA_HOME` (nếu đặt) trỏ đúng tới JDK 25+.
+
+---
+
+## 2. Chạy nhanh toàn bộ dự án bằng 1 lệnh (`app.py`)
+
+Từ thư mục gốc `OpenToWork/`, tệp [app.py](app.py) sẽ tự nạp `.env` (nếu có), tự nhận `.venv` ở thư mục gốc hoặc `ai/.venv` (nếu chưa có sẽ tự tạo `OpenToWork/.venv` và cài từ `requirements.txt`), tự cài `frontend/node_modules` nếu thiếu, tự tìm JDK 25 và khởi chạy đồng thời cả 3 dịch vụ:
+
 - **Frontend Next.js**: `http://localhost:3000`
 - **Backend Java Spring Boot**: `http://127.0.0.1:8080`
 - **AI Worker FastAPI (Swagger)**: `http://127.0.0.1:8000/docs`
 
 ### Windows (PowerShell)
+
 ```powershell
+# 1. Clone repo về máy
 git clone https://github.com/khangtrinh9a10-wq/OpenToWork.git
 Set-Location OpenToWork
 
-# Chuẩn bị biến môi trường (tùy chọn cho Gemini & Supabase dùng chung)
+# 2. Tạo tệp .env ở thư mục gốc từ file mẫu
 Copy-Item .env.example .env
+# -> Mở .env và điền DATABASE_URL + GEMINI_API_KEY (xem Mục 3)
 
-# Chạy toàn bộ dự án (AI + Backend + Frontend)
+# 3. (Tùy chọn) Nếu muốn tự tạo .venv ở gốc trước khi chạy:
+# python -m venv .venv
+# .\.venv\Scripts\python.exe -m pip install -r requirements.txt
+
+# 4. Chạy toàn bộ dự án (AI + Backend + Frontend)
 python app.py
 ```
 
-### Tùy chọn dòng lệnh của `app.py`
-```powershell
-python app.py --only ai       # Chỉ chạy AI Worker (:8000)
-python app.py --no-frontend   # Chỉ chạy AI + Backend
-python app.py --smoke         # Chạy toàn bộ, kiểm tra E2E rồi tự tắt sạch
+### macOS / Linux
+
+```bash
+git clone https://github.com/khangtrinh9a10-wq/OpenToWork.git
+cd OpenToWork
+cp .env.example .env
+# -> Mở .env và điền DATABASE_URL + GEMINI_API_KEY (xem Mục 3)
+python3 app.py
 ```
 
-> **Yêu cầu môi trường**:
-> - **AI Worker**: Python 3.10–3.12 (chỉ cần `requirements.txt` ở gốc; dùng `.\ai\.venv\Scripts\python.exe app.py` nếu máy đã có `ai/.venv`).
-> - **Backend**: JDK 25 (`winget install EclipseAdoptium.Temurin.25.JDK`).
-> - **Frontend**: Node.js >= 20 & npm.
+> **Lưu ý ở lần chạy đầu tiên:**
+> - Máy cần có kết nối Internet để `app.py` cài các gói trong [requirements.txt](requirements.txt), chạy `npm install` trong `frontend/` và tải mô hình `intfloat/multilingual-e5-small` về cache cục bộ. Từ lần chạy thứ 2 trở đi sẽ mở rất nhanh.
+> - Nếu máy đã có sẵn `ai/.venv`, có thể chạy trực tiếp bằng `.\ai\.venv\Scripts\python.exe app.py` hoặc chỉ cần `python app.py` (launcher tự ưu tiên `.venv` ở gốc rồi đến `ai/.venv`).
+> - Nhấn **`Ctrl+C`** trong terminal để tắt sạch cả 3 dịch vụ.
+
+### Các tùy chọn dòng lệnh của `app.py`
+
+```powershell
+python app.py --only ai       # Chỉ chạy AI Worker (:8000)
+python app.py --no-frontend   # Chỉ chạy AI (:8000) + Backend (:8080)
+python app.py --smoke         # Bật cả 3 dịch vụ, kiểm tra E2E rồi tự tắt sạch tiến trình
+```
 
 ---
 
-## 2. Kiến trúc luồng xử lý
+## 3. Cấu hình biến môi trường (`.env`)
+
+Tệp mẫu được đặt tại [.env.example](.env.example). Sao chép thành `.env` ngay tại **thư mục gốc `OpenToWork/.env`** (đã được [.gitignore](.gitignore) chặn để không lộ lên GitHub).
+
+> **Mẹo chạy nhanh với `app.py`:** Bạn chỉ cần điền **2 biến bí mật** là `DATABASE_URL` và `GEMINI_API_KEY` (nhận từ trưởng nhóm hoặc tự cấu hình). Khi chạy qua `app.py`, hàm `load_root_env()` tự tách `DATABASE_URL` thành `SUPABASE_DB_URL`, `SUPABASE_DB_USER`, `SUPABASE_DB_PASSWORD` cho Backend Java và tự đặt giá trị mặc định cho các biến cục bộ còn lại.
+
+| Biến môi trường | Bắt buộc? | Giá trị mẫu / Ý nghĩa |
+|---|---|---|
+| `DATABASE_URL` | **Có** (nối Supabase dùng chung) | `postgresql://postgres.<project-ref>:<DB_PASSWORD>@aws-1-ap-northeast-1.pooler.supabase.com:5432/postgres?sslmode=require` |
+| `GEMINI_API_KEY` | **Có** (nếu bật phân tích ngữ cảnh AI) | API key từ Google AI Studio. Nếu để trống, Layer 1 (VietQR, OCR, đối chiếu DB) vẫn hoạt động bình thường. |
+| `GEMINI_MODEL` | Tùy chọn | Mặc định `gemini-3.1-flash-lite`. |
+| `SUPABASE_DB_URL` | Chỉ khi chạy Backend **riêng** | `jdbc:postgresql://aws-1-ap-northeast-1.pooler.supabase.com:5432/postgres?prepareThreshold=0` *(tự sinh nếu chạy `app.py`)* |
+| `SUPABASE_DB_USER` | Chỉ khi chạy Backend **riêng** | `postgres.<project-ref>` *(tự sinh nếu chạy `app.py`)* |
+| `SUPABASE_DB_PASSWORD` | Chỉ khi chạy Backend **riêng** | `<DB_PASSWORD>` *(tự sinh nếu chạy `app.py`)* |
+| `AI_WORKER_BASE_URL` | Mặc định sẵn | `http://127.0.0.1:8000` |
+| `NEXT_PUBLIC_API_BASE_URL` | Mặc định sẵn | `http://localhost:8080` |
+| `VITE_API_URL` | Mặc định sẵn | `http://localhost:8080` |
+| `CORS_ALLOWED_ORIGINS` | Mặc định sẵn | `http://localhost:3000,http://127.0.0.1:3000` |
+| `IP_HASH_SALT` | Tùy chọn | Chuỗi bất kỳ để băm ẩn danh IP (`donateguard-local-dev-salt` cho dev). |
+
+---
+
+## 4. Kiến trúc luồng xử lý & cấu trúc thư mục
 
 ```text
 [Frontend (frontend/ - Next.js :3000)]
@@ -48,10 +104,6 @@ python app.py --smoke         # Chạy toàn bộ, kiểm tra E2E rồi tự t�
         ▼
 [AI Worker (ai/ - FastAPI :8000)]  ──►  VietQR + OCR 2 tầng + pHash/dHash + E5 + Gemini
 ```
-
----
-
-## 3. Cấu trúc thư mục dự án
 
 ```text
 OpenToWork/
@@ -71,23 +123,25 @@ OpenToWork/
 
 ---
 
-## 4. Chạy riêng lẻ từng module (khi phát triển độc lập)
+## 5. Chạy riêng lẻ từng module & kiểm thử
 
-### AI Worker (`ai/`, cổng `8000`)
+### Chạy riêng AI Worker (`ai/`, cổng `8000`)
+
 ```powershell
-py -3.12 -m venv ai\.venv
-.\ai\.venv\Scripts\python.exe -m pip install -r requirements.txt
-.\ai\.venv\Scripts\python.exe ai\run.py
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe ai\run.py
 ```
 
 ### Kiểm thử từng phần
+
 ```powershell
 # AI Worker (lint + unittest + pytest)
 Set-Location ai
-.\.venv\Scripts\python.exe -m pip install -r ..\requirements-dev.txt
-.\.venv\Scripts\python.exe -m ruff check app tests scripts run.py ..\app.py
-.\.venv\Scripts\python.exe -m unittest discover -s tests -v
-.\.venv\Scripts\python.exe -m pytest -q
+..\.venv\Scripts\python.exe -m pip install -r ..\requirements-dev.txt
+..\.venv\Scripts\python.exe -m ruff check app tests scripts run.py ..\app.py
+..\.venv\Scripts\python.exe -m unittest discover -s tests -v
+..\.venv\Scripts\python.exe -m pytest -q
 
 # Backend Java (JDK 25)
 Set-Location ..\backend
@@ -100,7 +154,18 @@ npm run typecheck
 
 ---
 
-## 5. Tài liệu tham chiếu quan trọng
+## 6. Xử lý lỗi thường gặp
+
+- **Báo cổng `3000`, `8000` hoặc `8080` đang bận**: Tắt tiến trình cũ đang chiếm cổng (Ctrl+C ở terminal cũ hoặc kiểm tra bằng `Get-NetTCPConnection -LocalPort 3000,8000,8080 -State Listen` trên Windows) rồi chạy lại `python app.py`.
+- **Không tìm thấy JDK 25**: Cài Eclipse Temurin JDK 25 (`winget install EclipseAdoptium.Temurin.25.JDK`) rồi mở **terminal mới** để nhận biến `PATH` / `JAVA_HOME`.
+- **Lần đầu chạy chờ tải lâu**: `app.py` đang tạo `.venv`, cài [requirements.txt](requirements.txt), cài `frontend/node_modules` và tải trọng số `intfloat/multilingual-e5-small`. Đợi lệnh tải xong hoàn toàn rồi mới mở `http://localhost:3000`.
+- **Mới thêm tài khoản lên Supabase nhưng UI chưa nhận**: Backend giữ RAM cache whitelist/chiến dịch trong `CampaignCacheService`. Hãy khởi động lại `python app.py` để Backend tải bản snapshot mới nhất từ Supabase.
+- **Lớp Gemini báo `UNAVAILABLE` dù có `GEMINI_API_KEY`**: Có thể do giới hạn tần suất (rate limit) của free-tier hoặc mạng chặn tới `generativelanguage.googleapis.com`; các tính năng đối chiếu deterministic (VietQR, OCR, Supabase) vẫn chạy bình thường.
+
+---
+
+## 7. Tài liệu tham chiếu quan trọng
+
 - [CONTRACT.md](CONTRACT.md) — Hợp đồng dữ liệu, HTTP API, enum trạng thái và kết nối Supabase PostgreSQL
 - [AGENTS.md](AGENTS.md) — Quy ước quyền ghi, phối hợp nhóm và kỷ luật commit
 - [ai/README.md](ai/README.md) — Chi tiết kỹ thuật nội bộ của AI Worker

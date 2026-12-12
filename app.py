@@ -66,21 +66,65 @@ def load_root_env() -> dict[str, str]:
     return env
 
 
-def ensure_ai_python(env: dict[str, str]) -> Path:
-    """Return ai/.venv python, creating and installing root requirements.txt if missing."""
-    venv_py = (
-        AI_DIR / ".venv" / "Scripts" / "python.exe"
+def _venv_python(venv_dir: Path) -> Path:
+    return (
+        venv_dir / "Scripts" / "python.exe"
         if IS_WIN
-        else AI_DIR / ".venv" / "bin" / "python"
+        else venv_dir / "bin" / "python"
     )
-    if not venv_py.exists():
-        print("[APP] Creating ai/.venv and installing requirements.txt ...", flush=True)
-        subprocess.run([sys.executable, "-m", "venv", str(AI_DIR / ".venv")], check=True, env=env)
-        subprocess.run(
-            [str(venv_py), "-m", "pip", "install", "-r", str(ROOT / "requirements.txt")],
-            check=True,
+
+
+def _has_ai_runtime(venv_py: Path, env: dict[str, str]) -> bool:
+    try:
+        proc = subprocess.run(
+            [str(venv_py), "-c", "import fastapi, uvicorn, zxingcpp"],
+            check=False,
+            capture_output=True,
+            timeout=15,
             env=env,
         )
+        return proc.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def ensure_ai_python(env: dict[str, str]) -> Path:
+    """Return .venv, ai/.venv, or VIRTUAL_ENV python; create root .venv if missing."""
+    candidates = [ROOT / ".venv", AI_DIR / ".venv"]
+    if env.get("VIRTUAL_ENV"):
+        candidates.append(Path(env["VIRTUAL_ENV"]))
+
+    for venv_dir in candidates:
+        venv_py = _venv_python(venv_dir)
+        if venv_py.exists():
+            if not _has_ai_runtime(venv_py, env):
+                print(
+                    f"[APP] Installing requirements.txt into {venv_dir} ...",
+                    flush=True,
+                )
+                subprocess.run(
+                    [
+                        str(venv_py),
+                        "-m",
+                        "pip",
+                        "install",
+                        "-r",
+                        str(ROOT / "requirements.txt"),
+                    ],
+                    check=True,
+                    env=env,
+                )
+            return venv_py
+
+    root_venv = ROOT / ".venv"
+    venv_py = _venv_python(root_venv)
+    print("[APP] Creating .venv and installing requirements.txt ...", flush=True)
+    subprocess.run([sys.executable, "-m", "venv", str(root_venv)], check=True, env=env)
+    subprocess.run(
+        [str(venv_py), "-m", "pip", "install", "-r", str(ROOT / "requirements.txt")],
+        check=True,
+        env=env,
+    )
     return venv_py
 
 

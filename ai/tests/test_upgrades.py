@@ -1,7 +1,9 @@
 import binascii
+import importlib.util
 import io
 import json
 import os
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -214,3 +216,57 @@ class UpgradesTests(unittest.TestCase):
                 "service_code": "QRIBFTTA",
             },
         )
+
+    def test_root_launcher_prefers_root_venv_and_supports_ai_venv(self):
+        launcher_path = Path(__file__).resolve().parents[2] / "app.py"
+        spec = importlib.util.spec_from_file_location("root_launcher", launcher_path)
+        launcher = importlib.util.module_from_spec(spec)
+        assert spec.loader is not None
+        sys.modules["root_launcher"] = launcher
+        spec.loader.exec_module(launcher)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ai_dir = root / "ai"
+            ai_dir.mkdir(parents=True)
+            root_py = launcher._venv_python(root / ".venv")
+            ai_py = launcher._venv_python(ai_dir / ".venv")
+
+            ai_py.parent.mkdir(parents=True)
+            ai_py.write_text("", encoding="utf-8")
+
+            with (
+                patch.object(launcher, "ROOT", root),
+                patch.object(launcher, "AI_DIR", ai_dir),
+                patch.object(launcher, "_has_ai_runtime", return_value=True),
+            ):
+                self.assertEqual(launcher.ensure_ai_python({}), ai_py)
+
+                root_py.parent.mkdir(parents=True)
+                root_py.write_text("", encoding="utf-8")
+                self.assertEqual(launcher.ensure_ai_python({}), root_py)
+
+        with tempfile.TemporaryDirectory() as tmp2:
+            root2 = Path(tmp2)
+            ai_dir2 = root2 / "ai"
+            ai_dir2.mkdir(parents=True)
+            calls = []
+
+            def fake_run(cmd, **_kwargs):
+                calls.append(cmd)
+                if len(cmd) >= 3 and cmd[1:3] == ["-m", "venv"]:
+                    target_py = launcher._venv_python(Path(cmd[3]))
+                    target_py.parent.mkdir(parents=True, exist_ok=True)
+                    target_py.write_text("", encoding="utf-8")
+
+            with (
+                patch.object(launcher, "ROOT", root2),
+                patch.object(launcher, "AI_DIR", ai_dir2),
+                patch.object(launcher.subprocess, "run", side_effect=fake_run),
+            ):
+                selected = launcher.ensure_ai_python({})
+
+            self.assertEqual(selected, launcher._venv_python(root2 / ".venv"))
+            self.assertEqual(len(calls), 2)
+            self.assertEqual(calls[0][1:3], ["-m", "venv"])
+            self.assertEqual(calls[1][1:4], ["-m", "pip", "install"])
