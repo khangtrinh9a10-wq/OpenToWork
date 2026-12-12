@@ -8,10 +8,12 @@ from pathlib import Path
 from unittest.mock import patch
 
 import httpx
+from fastapi.testclient import TestClient
 from PIL import Image
 
 from app import assistant, ocr
 from app.engine import extract, parse_qr
+from app.main import app
 
 
 def build_vietqr_payload(bank_bin: str, account_no: str) -> bytes:
@@ -143,3 +145,72 @@ class UpgradesTests(unittest.TestCase):
             ):
                 key, model = assistant.settings()
         self.assertEqual((key, model), ("test-root-key", "gemini-3.1-flash-lite"))
+
+    def test_extract_formatted_bank_after_holder(self):
+        post = (
+            "🌱Bạn có thể chung tay cùng thiện sự này qua:\n"
+            "• STK: 4338 - QUY TU THIEN VA BTXH VANG TRANG KHUYET\n"
+            "• Tại Ngân hàng TMCP Quân Đội (MB Bank)\n"
+            "• Với nội dung: “XEGAO - kèm lời nhắn gửi của bạn”"
+        )
+        self.assertEqual(extract(post), [("MB", "4338")])
+
+        client = TestClient(app)
+        resp = client.post("/v1/extract", data={"text": post})
+        self.assertEqual(resp.status_code, 200)
+        body = resp.json()
+        self.assertEqual(
+            body["text_stks"],
+            [
+                {
+                    "bank_bin": "970422",
+                    "bank_name": "MB",
+                    "normalized_stk": "4338",
+                }
+            ],
+        )
+
+    def test_extract_multiple_formatted_stk_bank_blocks(self):
+        post = (
+            "• STK: 4338 - QUY TU THIEN VA BTXH VANG TRANG KHUYET\n"
+            "• Tại Ngân hàng TMCP Quân Đội (MB Bank)\n"
+            "• STK: 0011223344 - QUY HO TRO\n"
+            "• Tại Ngân hàng TMCP Ngoại thương (Vietcombank)"
+        )
+        self.assertEqual(
+            extract(post),
+            [("MB", "4338"), ("Vietcombank", "0011223344")],
+        )
+
+    def test_saigonbank_mttq_hcm_vietqr_and_extract(self):
+        raw_qr = (
+            "00020101021138590010A000000727012900069704000115000870406001484"
+            "0208QRIBFTTA530370454005802VN62180814VQRc61d6c06ff 6304679A"
+        )
+        self.assertEqual(
+            parse_qr(raw_qr.encode("utf-8")),
+            (("Saigonbank", "000870406001484"), ""),
+        )
+        self.assertEqual(
+            extract(
+                "STK: 000870406001484 - Ngân hàng TMCP Sài Gòn Công Thương (Saigonbank)"
+            ),
+            [("Saigonbank", "000870406001484")],
+        )
+
+        client = TestClient(app)
+        resp = client.post("/v1/extract", data={"qr_raw_payload": raw_qr})
+        self.assertEqual(resp.status_code, 200)
+        body = resp.json()
+        self.assertEqual(body["warnings"], [])
+        self.assertEqual(len(body["qr_results"]), 1)
+        self.assertEqual(
+            body["qr_results"][0],
+            {
+                "bank_bin": "970400",
+                "bank_name": "Saigonbank",
+                "normalized_stk": "000870406001484",
+                "crc_valid": True,
+                "service_code": "QRIBFTTA",
+            },
+        )

@@ -236,8 +236,9 @@ class FullUpgradeTests(unittest.TestCase):
         curated_path = Path(__file__).resolve().parents[1] / "data" / "curated" / "campaigns.json"
         curated = json.loads(curated_path.read_text(encoding="utf-8"))
         campaigns_out, whitelists_out = build_seed_rows(curated)
-        self.assertEqual(len(campaigns_out), 12)
-        self.assertGreaterEqual(len(whitelists_out), 30)
+        self.assertEqual(len(campaigns_out), len(curated))
+        self.assertGreaterEqual(len(campaigns_out), 13)
+        self.assertGreaterEqual(len(whitelists_out), 33)
         for camp in campaigns_out:
             self.assertIn(camp["status"], {"ACTIVE", "CLOSED"})
             self.assertTrue(camp["verified_accounts"])
@@ -245,3 +246,4 @@ class FullUpgradeTests(unittest.TestCase):
         self.assertIn("0010000000355", stks)
         self.assertIn("55102025", stks)
         self.assertIn("120000058888", stks)
+        self.assertIn("000870406001484", stks)

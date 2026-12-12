@@ -413,5 +413,35 @@
     ],
     "note": "Tài khoản VND chính thức của Quỹ Tấm lòng Việt - Đài Truyền hình Việt Nam.",
     "checked": "2026-12-12"
+  },
+  {
+    "id": "mttq_hcm",
+    "organization_id": "MTTQ_HCM",
+    "title": "Ủy ban Mặt trận Tổ quốc Việt Nam TP.HCM · Tiếp nhận ủng hộ thiên tai, cứu trợ",
+    "org": "Ủy ban Mặt trận Tổ quốc Việt Nam TP.HCM",
+    "published": null,
+    "source": "https://hcmcpv.org.vn",
+    "anchors": [
+      [
+        "MTTQ TP.HCM",
+        "Mặt trận Tổ quốc Việt Nam TP.HCM",
+        "Mặt trận Tổ quốc TP.HCM",
+        "UBMT TO QUOC VIET NAM"
+      ],
+      [
+        "ủng hộ",
+        "cứu trợ",
+        "thiên tai",
+        "Saigonbank"
+      ]
+    ],
+    "accounts": [
+      [
+        "Saigonbank",
+        "000870406001484"
+      ]
+    ],
+    "note": "Tài khoản VND chính thức của Ủy ban Mặt trận Tổ quốc Việt Nam TP.HCM mở tại Ngân hàng TMCP Sài Gòn Công Thương (Saigonbank) - CN Bình Chánh, PGD Kỳ Hòa.",
+    "checked": "2026-12-12"
   }
 ]

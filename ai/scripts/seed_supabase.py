@@ -28,6 +28,7 @@ CAMPAIGN_CODE_MAP = {
     "poor": ("CAMP_2026_011", "ACTIVE"),
     "nfvc": ("CAMP_2026_012", "ACTIVE"),
     "tamlongviet": ("CAMP_2026_013", "ACTIVE"),
+    "mttq_hcm": ("CAMP_2026_014", "ACTIVE"),
 }
 
 

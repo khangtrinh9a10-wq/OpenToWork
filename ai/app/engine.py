@@ -53,11 +53,31 @@ BANKS = {
     "Shinhan Bank": ("970424", "shinhan bank|shinhan"),
     "CAKE": ("546034", "cake by vpbank"),
     "Timo": ("963388", "timo"),
+    "Saigonbank": ("970400", "saigonbank|sai gon cong thuong|sgb"),
+    "DongABank": ("970406", "dong a bank|dongabank|vikki"),
+    "GPBank": ("970408", "gpbank"),
+    "BacABank": ("970409", "bac a bank|bacabank"),
+    "OceanBank": ("970414", "oceanbank|mbv"),
+    "NCB": ("970419", "ncb"),
+    "VietABank": ("970427", "vietabank|viet a bank"),
+    "SCB": ("970429", "scb"),
+    "PGBank": ("970430", "pgbank|pg bank"),
+    "VietBank": ("970433", "vietbank"),
+    "Indovina Bank": ("970434", "indovina|ivb"),
+    "BaoVietBank": ("970438", "baovietbank|bao viet bank"),
+    "PublicBank": ("970439", "public bank|publicbank"),
+    "CBBank": ("970444", "cbbank|vcbneo"),
+    "Co-opBank": ("970446", "coopbank|co-opbank"),
+    "KienLongBank": ("970452", "kienlongbank|kien long bank"),
+    "Woori Bank": ("970457", "woori bank|wooribank"),
+    "UOB": ("970458", "uob"),
+    "HSBC": ("458761", "hsbc"),
 }
 BY_BIN = {value[0]: name for name, value in BANKS.items()}
 BANK_RE = re.compile(r"\b(?:" + "|".join(v[1] for v in BANKS.values()) + r")\b")
 NUMBER = re.compile(r"(?<!\w)(?:ct1111|[0-9](?:[. \t]*[0-9]){3,18})(?!\w)")
 LABEL = r"(?:stk|so tk|so tai khoan|tai khoan|tk|so hieu tai khoan)"
+BANK_PREFIX = re.compile(r"\b(?:ngan hang|nh)\b[^\n]{0,45}$")
 Image.MAX_IMAGE_PIXELS = 16_000_000
 
 
@@ -85,8 +105,13 @@ def extract(text):
         )
         for m in BANK_RE.finditer(s)
     ]
+    num_matches = list(NUMBER.finditer(s))
+    consumed_until = -1
     result = []
-    for m in NUMBER.finditer(s):
+    for idx, m in enumerate(num_matches):
+        next_num_start = (
+            num_matches[idx + 1].start() if idx + 1 < len(num_matches) else len(s)
+        )
         left = s[max(0, m.start() - 70) : m.start()]
         right = s[m.end() : m.end() + 30]
         if re.search(
@@ -98,6 +123,8 @@ def extract(text):
         labeled = re.search(r"\b" + LABEL + r"\b(?:\W|la\b|so\b)*$", left)
         neighbors = []
         for start, end, bank in banks:
+            if end <= m.start() and start <= consumed_until:
+                continue
             gap = s[end : m.start()] if end <= m.start() else s[m.end() : start]
             if len(gap) <= 40 and re.fullmatch(
                 r"(?:\W|tai\b|ngan hang\b|nh\b|" + LABEL + r"\b)*", gap
@@ -118,13 +145,24 @@ def extract(text):
                 bank = next(
                     k for k, v in BANKS.items() if re.fullmatch(v[1], explicit[1])
                 )
-        if labeled and not bank and len(banks) == 1:
-            start, end, candidate = banks[0]
-            context = s[max(0, start - 15) : start]
-            if abs(start - m.start()) <= 100 and re.search(
-                r"(?:ngan hang|nh)\W*$", context
-            ):
-                bank = candidate
+        if labeled and not bank:
+            window_end = min(next_num_start, m.end() + 180)
+            for start, end, candidate in banks:
+                if m.end() <= start < window_end:
+                    line_start = max(m.end(), s.rfind("\n", m.end(), start) + 1)
+                    if BANK_PREFIX.search(s[line_start:start]):
+                        bank = candidate
+                        line_end = s.find("\n", end)
+                        consumed_until = max(
+                            consumed_until, len(s) if line_end == -1 else line_end
+                        )
+                        break
+        if labeled and not bank and len({b for _, _, b in banks}) == 1:
+            for start, _end, candidate in banks:
+                context = s[max(0, start - 55) : start]
+                if abs(start - m.start()) <= 160 and BANK_PREFIX.search(context):
+                    bank = candidate
+                    break
         if not (labeled or bank or m[0] == "ct1111"):
             continue
         number = re.sub(r"\D", "", m[0])
