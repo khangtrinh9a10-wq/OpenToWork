@@ -23,6 +23,11 @@ export function DiffView({ diff }: DiffViewProps) {
             {diff.original_title} · {diff.source_name}
             {verifiedDate ? ` (cập nhật ${verifiedDate})` : ""}
           </p>
+          {diff.campaign_status === "CLOSED" && (
+            <p className="mt-1 inline-block rounded-md border border-[#b45309]/25 bg-[#fffbeb] px-2 py-0.5 text-[12px] font-medium text-[#92400e]">
+              Chiến dịch gốc đã kết thúc tiếp nhận — kiểm tra kỹ trước khi chuyển khoản
+            </p>
+          )}
         </div>
 
         {/* Các chỉ số đối chiếu định lượng */}

@@ -178,6 +178,33 @@ export function ResultCard({
             </ul>
           )}
 
+          {result.warnings && result.warnings.length > 0 && (
+            <div className="rounded-xl border border-[#b45309]/25 bg-[#fffbeb]/80 p-3.5">
+              <p className="text-[12px] font-medium text-[#92400e]">
+                Cảnh báo kỹ thuật khi trích xuất
+              </p>
+              <ul className="mt-1.5 space-y-1 text-[13px] text-[#78350f]">
+                {result.warnings.map((warning, idx) => (
+                  <li key={`${warning}-${idx}`} className="flex items-start gap-2">
+                    <span className="mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full bg-[#b45309]" />
+                    <span>{warning}</span>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+
+          {result.ai_analysis.ocr_extracted_text && (
+            <details className="rounded-xl border border-[#1f1b16]/10 bg-[#f7f4ee]/60 p-3.5">
+              <summary className="cursor-pointer text-[12px] font-medium text-[#5e554a]">
+                Nội dung đọc được từ ảnh (OCR) để bạn tự đối chiếu
+              </summary>
+              <p className="mt-2 whitespace-pre-wrap text-[13px] leading-relaxed text-[#1f1b16]">
+                {result.ai_analysis.ocr_extracted_text}
+              </p>
+            </details>
+          )}
+
           {result.ai_analysis.context_reasoning && (
             <div className="rounded-xl border border-[#1f1b16]/10 bg-[#f7f4ee]/60 p-3.5">
               <p className="text-[12px] font-medium text-[#5e554a]">

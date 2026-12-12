@@ -113,6 +113,7 @@ export function ScanForm({
           <textarea
             id="scan-text-input"
             rows={4}
+            maxLength={12000}
             value={text}
             disabled={isLoading}
             onChange={(e) => onTextChange(e.target.value)}

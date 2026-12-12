@@ -66,6 +66,7 @@ export const DiffMatchDtoSchema = z.object({
   source_name: z.string(),
   source_url: z.string(),
   verified_at: z.string(),
+  campaign_status: z.enum(["ACTIVE", "CLOSED"]).nullable().optional(),
   text_containment_score: z.number().nullable(),
   tfidf_cosine_score: z.number().nullable(),
   image_min_hamming: z.number().nullable(),
@@ -82,6 +83,7 @@ export const ScanVerifyResponseDtoSchema = z.object({
   limitation_note: z.string(),
   recommended_action: z.string(),
   flags: z.array(FlagCodeSchema),
+  warnings: z.array(z.string()).optional(),
   extracted_accounts: z.array(ExtractedAccountDtoSchema),
   diff_match: DiffMatchDtoSchema.nullable(),
   ai_analysis: z.object({
