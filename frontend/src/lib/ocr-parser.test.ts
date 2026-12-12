@@ -1,6 +1,13 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { normalizeViLabelKey, parseStructuredOcr } from "./utils";
+import {
+  extractUrlsFromText,
+  getUrlDomain,
+  isStandaloneUrlText,
+  normalizeViLabelKey,
+  parseStructuredOcr,
+  stripTrackingParamsForPreview,
+} from "./utils";
 
 test("parses Hope Vietcombank QR OCR strings preserving QUY HY VONG and masked prefix 001****602", () => {
   // Tier-1 clean label + masked STK + QR account must NOT leak QR full number into OCR card
@@ -72,5 +79,55 @@ test("marks multi-account or multi-bank OCR ambiguous regardless of order", () =
     assert.equal(res.provider, null);
     assert.equal(res.accountName, null);
     assert.equal(res.accountNumber, null);
+  }
+});
+
+test("extracts single/multi URLs, cleans tracking params, and separates per-image OCR", () => {
+  const cleanUrl = "https://thiennguyen.app/donate-target/9000123456789012345";
+  const trackingUrl = `${cleanUrl}?fbclid=demo_token&utm_source=facebook#top`;
+  assert.equal(isStandaloneUrlText(trackingUrl), true);
+  assert.equal(getUrlDomain(trackingUrl), "thiennguyen.app");
+  assert.equal(stripTrackingParamsForPreview(trackingUrl), cleanUrl);
+
+  const multi = "Xem https://vnexpress.net/a.html và https://tuoitre.vn/b.htm";
+  assert.equal(isStandaloneUrlText(multi), false);
+  assert.deepEqual(extractUrlsFromText(multi), [
+    "https://vnexpress.net/a.html",
+    "https://tuoitre.vn/b.htm",
+  ]);
+
+  // P0-5: Per-image parsing keeps Image A holder separate from Image B STK
+  const pageA = parseStructuredOcr("Tên chủ TK: NGUYEN VAN A", []);
+  const pageB = parseStructuredOcr("STK: 0000000001 - MB", [
+    { source: "OCR", bank_name: "MB", normalized_stk: "0000000001" },
+  ]);
+  assert.equal(pageA.accountName, "NGUYEN VAN A");
+  assert.equal(pageA.accountNumber, null);
+  assert.equal(pageB.accountName, null);
+  assert.equal(pageB.accountNumber, "0000000001");
+});
+
+test("MoMo unlabeled adjacent OCR name rule: positive match and strict negative controls", () => {
+  // Positive: single MoMo wallet evidence + 1 masked line + single valid name immediately above
+  const momoOcr = "Ví MoMo\nNGUYEN VAN MAU\n090****123\nQuét mã để chuyển tiền";
+  const okMomo = parseStructuredOcr(momoOcr, [], {
+    qrObservationsForPage: [{ account_kind: "WALLET", provider_hint: "MoMo", status_code: "UNSUPPORTED_WALLET_IDENTIFIER" }],
+  });
+  assert.equal(okMomo.provider, "MoMo");
+  assert.equal(okMomo.accountName, "NGUYEN VAN MAU");
+  assert.equal(okMomo.accountNameUnverified, true);
+  assert.equal(okMomo.accountNumber, "090****123");
+
+  // Negative controls: heading/logo/slogan/hotline/digits/multiple recipients/non-MoMo bank
+  const negativeCases = [
+    "MoMo\nQUÉT MÃ\n090****123",
+    "MoMo\nHotline 19001234\n090****123",
+    "MoMo\nNGUYEN VAN A 123\n090****123",
+    "MoMo\nNGUYEN VAN A\n090****123\nTRAN THI B\n091****456",
+    "Vietcombank\nNGUYEN VAN MAU\n001****602",
+  ];
+  for (const txt of negativeCases) {
+    const res = parseStructuredOcr(txt, []);
+    assert.equal(res.accountName, null);
   }
 });

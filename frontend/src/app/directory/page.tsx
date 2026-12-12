@@ -202,7 +202,7 @@ export default function DirectoryPage() {
                     <div className="mt-3 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[#1f1b16]/10 bg-[#f7f4ee]/70 px-3.5 py-2.5">
                       <div>
                         <p className="text-[12px] text-[#7b7266]">
-                          {item.bank_name} · BIN {item.bank_bin}
+                          {item.bank_name}
                         </p>
                         <p className="font-mono text-[16px] font-semibold text-[#1f1b16] tabular-nums">
                           {item.normalized_stk}
@@ -246,8 +246,8 @@ export default function DirectoryPage() {
                   >
                     <div className="flex flex-wrap items-start justify-between gap-2">
                       <div>
-                        <p className="font-mono text-[12px] text-[#7b7266]">
-                          {camp.campaign_code} · {camp.source_name}
+                        <p className="text-[12px] text-[#7b7266]">
+                          {camp.source_name}
                         </p>
                         <h2 className="mt-0.5 text-[16px] font-medium text-[#1f1b16]">
                           {camp.title}
@@ -272,7 +272,7 @@ export default function DirectoryPage() {
                           className="rounded-xl border border-[#1f1b16]/10 bg-[#f7f4ee]/70 px-3.5 py-2.5"
                         >
                           <p className="text-[12px] text-[#7b7266]">
-                            {acc.bank_name} · BIN {acc.bank_bin}
+                            {acc.bank_name}
                           </p>
                           <p className="font-mono text-[15px] font-semibold text-[#1f1b16] tabular-nums">
                             {acc.normalized_stk}

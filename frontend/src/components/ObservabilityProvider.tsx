@@ -7,7 +7,6 @@ import {
   useState,
   type ReactNode,
 } from "react";
-import { ObservabilityDrawer } from "@/components/ObservabilityDrawer";
 import type { ScanVerifyResponseDto } from "@/lib/schemas";
 
 interface ObservabilityContextValue {
@@ -15,8 +14,6 @@ interface ObservabilityContextValue {
   setEnableAi: (enabled: boolean) => void;
   lastResult: ScanVerifyResponseDto | null;
   setLastResult: (result: ScanVerifyResponseDto | null) => void;
-  openDrawer: () => void;
-  closeDrawer: () => void;
 }
 
 const ObservabilityContext = createContext<ObservabilityContextValue | null>(
@@ -24,11 +21,10 @@ const ObservabilityContext = createContext<ObservabilityContextValue | null>(
 );
 
 export function ObservabilityProvider({ children }: { children: ReactNode }) {
-  const [enableAi, setEnableAi] = useState(true);
+  const [enableAi, setEnableAi] = useState(false);
   const [lastResult, setLastResult] = useState<ScanVerifyResponseDto | null>(
     null
   );
-  const [drawerOpen, setDrawerOpen] = useState(false);
 
   const value = useMemo<ObservabilityContextValue>(
     () => ({
@@ -36,8 +32,6 @@ export function ObservabilityProvider({ children }: { children: ReactNode }) {
       setEnableAi,
       lastResult,
       setLastResult,
-      openDrawer: () => setDrawerOpen(true),
-      closeDrawer: () => setDrawerOpen(false),
     }),
     [enableAi, lastResult]
   );
@@ -45,13 +39,6 @@ export function ObservabilityProvider({ children }: { children: ReactNode }) {
   return (
     <ObservabilityContext.Provider value={value}>
       {children}
-      <ObservabilityDrawer
-        open={drawerOpen}
-        onClose={() => setDrawerOpen(false)}
-        enableAi={enableAi}
-        onToggleAi={setEnableAi}
-        result={lastResult}
-      />
     </ObservabilityContext.Provider>
   );
 }

@@ -24,27 +24,22 @@ export function DiffView({ diff }: DiffViewProps) {
             {verifiedDate ? ` (cập nhật ${verifiedDate})` : ""}
           </p>
           {diff.campaign_status === "CLOSED" && (
-            <p className="mt-1 inline-block rounded-md border border-[#b45309]/25 bg-[#fffbeb] px-2 py-0.5 text-[12px] font-medium text-[#92400e]">
-              Chiến dịch gốc đã kết thúc tiếp nhận — kiểm tra kỹ trước khi chuyển khoản
+            <p className="mt-1 inline-block rounded-md border border-[#b45309]/35 bg-[#fffbeb] px-2.5 py-1 text-[12px] font-semibold text-[#92400e]">
+              Chiến dịch đã kết thúc tiếp nhận — kiểm tra kỹ thông báo mới trước khi chuyển khoản
             </p>
           )}
         </div>
 
-        {/* Các chỉ số đối chiếu định lượng */}
-        <div className="flex flex-wrap items-center gap-2 font-mono text-[12px] text-[#5e554a] tabular-nums">
+        {/* Thông tin tương đồng tổng hợp cho người dùng */}
+        <div className="flex flex-wrap items-center gap-2 text-[12px] text-[#5e554a] tabular-nums">
           {diff.text_containment_score !== null && (
-            <span className="rounded-md border border-[#1f1b16]/10 bg-[#fdfbf7] px-2 py-0.5">
-              Khớp chữ {(diff.text_containment_score * 100).toFixed(0)}%
-            </span>
-          )}
-          {diff.tfidf_cosine_score !== null && (
-            <span className="rounded-md border border-[#1f1b16]/10 bg-[#fdfbf7] px-2 py-0.5">
-              TF-IDF {(diff.tfidf_cosine_score * 100).toFixed(0)}%
+            <span className="rounded-md border border-[#1f1b16]/10 bg-[#fdfbf7] px-2.5 py-0.5">
+              Nội dung tương đồng {(diff.text_containment_score * 100).toFixed(0)}%
             </span>
           )}
           {diff.image_min_hamming !== null && (
-            <span className="rounded-md border border-[#1f1b16]/10 bg-[#fdfbf7] px-2 py-0.5">
-              Ảnh Hamming {diff.image_min_hamming}
+            <span className="rounded-md border border-[#1f1b16]/10 bg-[#fdfbf7] px-2.5 py-0.5">
+              Trùng hình ảnh gốc
             </span>
           )}
         </div>
@@ -68,7 +63,6 @@ export function DiffView({ diff }: DiffViewProps) {
                 >
                   <p className="text-[12px] text-[#5e554a]">
                     {acc.bank_name || "Chưa rõ ngân hàng"}
-                    {acc.bank_bin ? ` · BIN ${acc.bank_bin}` : ""}
                   </p>
                   <p className="mt-0.5 break-all font-mono text-[15px] font-semibold text-[#991b1b] tabular-nums">
                     {acc.normalized_stk}
@@ -98,7 +92,7 @@ export function DiffView({ diff }: DiffViewProps) {
                   className="rounded-lg border border-[#1d4ed8]/15 bg-[#fdfbf7] px-3 py-2"
                 >
                   <p className="text-[12px] text-[#5e554a]">
-                    {acc.bank_name} · BIN {acc.bank_bin}
+                    {acc.bank_name}
                   </p>
                   <p className="mt-0.5 break-all font-mono text-[15px] font-semibold text-[#1f1b16] tabular-nums">
                     {acc.normalized_stk}

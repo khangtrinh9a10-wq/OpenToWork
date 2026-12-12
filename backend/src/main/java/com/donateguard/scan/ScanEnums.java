@@ -28,6 +28,7 @@ public final class ScanEnums {
         IMAGE_MATCH_ONLY,
         COMMUNITY_FLAGGED,
         AI_CONTEXT_CONTRADICTION,
-        OCR_FALLBACK_USED
+        OCR_FALLBACK_USED,
+        CAMPAIGN_CLOSED
     }
 }

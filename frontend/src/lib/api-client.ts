@@ -13,7 +13,7 @@ import {
   type VerifiedCampaignSummaryDto,
 } from "./schemas";
 
-const REQUEST_TIMEOUT_MS = 15_000;
+const REQUEST_TIMEOUT_MS = 25_000;
 const RETRYABLE_GET_STATUSES = new Set([502, 503, 504]);
 
 export class ApiClientError extends Error {
@@ -60,10 +60,29 @@ async function parseJsonSafe(res: Response): Promise<unknown | null> {
 async function fetchWithTimeout(
   url: string,
   init: RequestInit,
-  timeoutMs = REQUEST_TIMEOUT_MS
+  timeoutMs = REQUEST_TIMEOUT_MS,
+  externalSignal?: AbortSignal
 ): Promise<Response> {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, timeoutMs);
+
+  const onExternalAbort = () => controller.abort();
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      clearTimeout(timer);
+      throw new ApiClientError({
+        message: "Yêu cầu kiểm tra trước đó đã được hủy.",
+        statusCode: null,
+        errorCode: "REQUEST_ABORTED",
+        retryable: false,
+      });
+    }
+    externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+  }
 
   try {
     return await fetch(url, {
@@ -71,9 +90,17 @@ async function fetchWithTimeout(
       signal: controller.signal,
     });
   } catch (err) {
-    if (err instanceof DOMException && err.name === "AbortError") {
+    if (externalSignal?.aborted) {
       throw new ApiClientError({
-        message: "Kết nối quá thời gian chờ (15 giây). Vui lòng kiểm tra mạng và thử lại.",
+        message: "Yêu cầu kiểm tra trước đó đã được hủy.",
+        statusCode: null,
+        errorCode: "REQUEST_ABORTED",
+        retryable: false,
+      });
+    }
+    if (timedOut || (err instanceof DOMException && err.name === "AbortError")) {
+      throw new ApiClientError({
+        message: "Kết nối quá thời gian chờ (25 giây). Vui lòng kiểm tra mạng và thử lại.",
         statusCode: null,
         errorCode: "CLIENT_TIMEOUT",
         retryable: true,
@@ -87,6 +114,9 @@ async function fetchWithTimeout(
     });
   } finally {
     clearTimeout(timer);
+    if (externalSignal) {
+      externalSignal.removeEventListener("abort", onExternalAbort);
+    }
   }
 }
 
@@ -194,9 +224,14 @@ async function fetchGetWithSingleRetry<T>(
 
 export interface VerifyScanInput {
   text?: string;
+  url?: string;
+  urls?: string[];
   qrRawPayload?: string;
+  qrRawPayloads?: string[];
+  explicitUrlSelection?: boolean;
   images?: File[];
   enableAi?: boolean;
+  signal?: AbortSignal;
 }
 
 /**
@@ -206,12 +241,34 @@ export async function verifyScan(
   input: VerifyScanInput
 ): Promise<ScanVerifyResponseDto> {
   const trimmedText = input.text?.trim() || "";
-  const trimmedQr = input.qrRawPayload?.trim() || "";
+  const urlList = (
+    input.urls !== undefined
+      ? input.urls
+      : input.url?.trim()
+        ? [input.url.trim()]
+        : []
+  )
+    .map((u) => u.trim())
+    .filter(Boolean);
+  const qrList = (
+    input.qrRawPayloads !== undefined
+      ? input.qrRawPayloads
+      : input.qrRawPayload?.trim()
+        ? [input.qrRawPayload.trim()]
+        : []
+  )
+    .map((q) => q.trim())
+    .filter(Boolean);
   const rawImages = input.images ?? [];
 
-  if (!trimmedText && !trimmedQr && rawImages.length === 0) {
+  if (
+    !trimmedText &&
+    urlList.length === 0 &&
+    qrList.length === 0 &&
+    rawImages.length === 0
+  ) {
     throw new ApiClientError({
-      message: "Vui lòng dán nội dung, quét mã QR hoặc tải lên ít nhất 1 hình ảnh.",
+      message: "Vui lòng dán nội dung, liên kết, quét mã QR hoặc tải lên ít nhất 1 hình ảnh.",
       statusCode: 400,
       errorCode: "INVALID_INPUT",
       retryable: false,
@@ -226,19 +283,30 @@ export async function verifyScan(
   if (trimmedText) {
     formData.append("text", trimmedText);
   }
-  if (trimmedQr) {
-    formData.append("qr_raw_payload", trimmedQr);
+  for (const url of urlList) {
+    formData.append("url", url);
+  }
+  if (input.explicitUrlSelection) {
+    formData.append("explicit_url_selection", "true");
+  }
+  for (const qr of qrList) {
+    formData.append("qr_raw_payload", qr);
   }
   for (const file of compressedImages) {
     // Khớp @RequestParam("images") MultipartFile[] của Spring Boot (không dùng images[])
     formData.append("images", file, file.name);
   }
-  formData.append("enable_ai", input.enableAi === false ? "false" : "true");
+  formData.append("enable_ai", input.enableAi === true ? "true" : "false");
 
-  const res = await fetchWithTimeout(`${getApiBaseUrl()}/api/v1/scans/verify`, {
-    method: "POST",
-    body: formData,
-  });
+  const res = await fetchWithTimeout(
+    `${getApiBaseUrl()}/api/v1/scans/verify`,
+    {
+      method: "POST",
+      body: formData,
+    },
+    REQUEST_TIMEOUT_MS,
+    input.signal
+  );
 
   return handleApiResponse(res, ScanVerifyResponseDtoSchema);
 }

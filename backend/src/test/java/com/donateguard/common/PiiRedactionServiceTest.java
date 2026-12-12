@@ -29,6 +29,29 @@ class PiiRedactionServiceTest {
         assertThat(service.normalizeStk("0011.00.1932418")).isEqualTo("0011001932418");
         assertThat(service.maskStk("0011001932418")).isEqualTo("******2418");
         assertThat(service.maskStk("2022")).isEqualTo("****");
+        assertThat(service.maskStk("12345")).isEqualTo("*****");
+        assertThat(service.maskStk("123456")).isEqualTo("******");
+        assertThat(service.maskStk("1234567")).isEqualTo("*******");
+    }
+
+    @Test
+    void redactsShortStksWithSeparatorsWithoutMaskingYearsAndStripsTrackingQueries() {
+        for (String stk : java.util.List.of("4123", "51234", "612345", "7123456")) {
+            String raw = "Ủng hộ năm 2025. STK MB " + stk;
+            String redacted = service.redactSnippet(raw, java.util.List.of(stk), 500);
+            assertThat(redacted).isNotNull();
+            assertThat(redacted).doesNotContain(stk);
+            assertThat(redacted).contains("năm 2025");
+        }
+
+        String spaced = "Số tài khoản 12.34-56 MB năm 2026 https://thiennguyen.app/donate-target/123?fbclid=secret";
+        String redactedSpaced = service.redactSnippet(spaced, java.util.List.of("123456"), 500);
+        assertThat(redactedSpaced)
+                .isNotNull()
+                .doesNotContain("12.34-56")
+                .doesNotContain("123456")
+                .doesNotContain("fbclid")
+                .contains("năm 2026");
     }
 
     @Test
@@ -40,5 +63,22 @@ class PiiRedactionServiceTest {
         String h2 = service.hashIp("203.0.113.10");
         String h3 = service.hashIp("203.0.113.11");
         assertThat(h1).hasSize(64).isEqualTo(h2).isNotEqualTo(h3);
+    }
+
+    @Test
+    void redactsLabeledPersonalNamesAndUnlabeledWalletNamesWhilePreservingOrgNames() {
+        String labeled = "Chủ TK: Nguyễn Văn Giả Lập · STK 0011001932418 · Quỹ Hy vọng";
+        String redactedLabeled = service.redact(labeled);
+        assertThat(redactedLabeled)
+                .doesNotContain("Nguyễn Văn Giả Lập")
+                .contains("[REDACTED_NAME]")
+                .contains("Quỹ Hy vọng");
+
+        String momoPoster = "Ví MoMo\nTRAN MINH GIA LAP\n090****123\nQUY HY VONG";
+        String redactedPoster = service.redact(momoPoster);
+        assertThat(redactedPoster)
+                .doesNotContain("TRAN MINH GIA LAP")
+                .contains("[REDACTED_NAME]")
+                .contains("QUY HY VONG");
     }
 }

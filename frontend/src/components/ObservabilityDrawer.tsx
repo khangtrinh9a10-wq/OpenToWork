@@ -55,15 +55,16 @@ export function ObservabilityDrawer({
             <div className="flex items-start justify-between gap-4">
               <div>
                 <p className="text-[14px] font-medium text-[#1f1b16]">
-                  Tầng tăng cường AI (Layer 2)
+                  Phân tích ngữ cảnh bằng Gemini
                 </p>
                 <p className="mt-1 text-[12px] leading-relaxed text-[#5e554a]">
-                  Khi tắt, hệ thống gửi <code className="font-mono">enable_ai=false</code> và chỉ chạy tầng xác định (VietQR, STK, Containment, pHash/dHash).
+                  Mặc định tắt (<code className="font-mono">enable_ai=false</code>). OCR, giải mã VietQR, đọc bài báo công khai và đối chiếu danh mục PostgreSQL luôn chạy độc lập.
                 </p>
               </div>
               <button
                 type="button"
                 role="switch"
+                aria-label="Bật hoặc tắt phân tích ngữ cảnh bằng Gemini"
                 aria-checked={enableAi}
                 onClick={() => onToggleAi(!enableAi)}
                 className={cn(

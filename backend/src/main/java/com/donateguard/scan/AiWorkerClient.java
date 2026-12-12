@@ -4,7 +4,10 @@ import com.donateguard.common.exception.AppException;
 import com.donateguard.scan.ScanEnums.AiStatus;
 import com.fasterxml.jackson.annotation.JsonProperty;
 import java.io.IOException;
+import java.util.ArrayList;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Set;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.core.io.ByteArrayResource;
@@ -46,6 +49,58 @@ public class AiWorkerClient {
             String phashHex,
             String dhashHex) {}
 
+    public record QrObservationExtractDto(
+            String observationId,
+            String sourceId,
+            String channel,
+            Integer fileIndex,
+            Integer qrIndex,
+            String payloadType,
+            String accountKind,
+            Boolean decoded,
+            Boolean crcValid,
+            String statusCode,
+            String reason,
+            String bankBin,
+            String bankName,
+            String providerHint,
+            String serviceCode,
+            String normalizedStk,
+            String maskedIdentifier,
+            String targetKey) {}
+
+    public record OcrPageExtractDto(
+            Integer fileIndex,
+            String text,
+            Boolean ocrUnavailable,
+            List<TextStkDto> ocrStks,
+            List<QrResultDto> qrResults,
+            List<QrObservationExtractDto> qrObservations) {
+
+        public OcrPageExtractDto(
+                Integer fileIndex,
+                String text,
+                Boolean ocrUnavailable,
+                List<TextStkDto> ocrStks,
+                List<QrResultDto> qrResults) {
+            this(fileIndex, text, ocrUnavailable, ocrStks, qrResults, List.of());
+        }
+
+        public List<TextStkDto> safeOcrStks() {
+            return ocrStks != null ? ocrStks : List.of();
+        }
+
+        public List<QrResultDto> safeQrResults() {
+            return qrResults != null ? qrResults : List.of();
+        }
+
+        public List<QrObservationExtractDto> safeQrObservations() {
+            return qrObservations != null ? qrObservations : List.of();
+        }
+    }
+
+    public record ImagePayload(String filename, String contentType, byte[] bytes) {}
+
     public record ExtractResponse(
             List<QrResultDto> qrResults,
             List<TextStkDto> textStks,
@@ -55,7 +110,9 @@ public class AiWorkerClient {
             @JsonProperty("word_2grams") List<String> word2grams,
             List<ImageHashDto> imageHashes,
             String ocrExtractedText,
-            List<String> warnings) {
+            List<String> warnings,
+            List<OcrPageExtractDto> ocrPages,
+            List<QrObservationExtractDto> qrObservations) {
 
         public ExtractResponse(
                 List<QrResultDto> qrResults,
@@ -65,7 +122,34 @@ public class AiWorkerClient {
                 List<ImageHashDto> imageHashes,
                 String ocrExtractedText,
                 List<String> warnings) {
-            this(qrResults, textStks, null, null, normalizedText, word2grams, imageHashes, ocrExtractedText, warnings);
+            this(qrResults, textStks, null, null, normalizedText, word2grams, imageHashes, ocrExtractedText, warnings, List.of(), List.of());
+        }
+
+        public ExtractResponse(
+                List<QrResultDto> qrResults,
+                List<TextStkDto> textStks,
+                List<TextStkDto> typedStks,
+                List<TextStkDto> ocrStks,
+                String normalizedText,
+                List<String> word2grams,
+                List<ImageHashDto> imageHashes,
+                String ocrExtractedText,
+                List<String> warnings) {
+            this(qrResults, textStks, typedStks, ocrStks, normalizedText, word2grams, imageHashes, ocrExtractedText, warnings, List.of(), List.of());
+        }
+
+        public ExtractResponse(
+                List<QrResultDto> qrResults,
+                List<TextStkDto> textStks,
+                List<TextStkDto> typedStks,
+                List<TextStkDto> ocrStks,
+                String normalizedText,
+                List<String> word2grams,
+                List<ImageHashDto> imageHashes,
+                String ocrExtractedText,
+                List<String> warnings,
+                List<OcrPageExtractDto> ocrPages) {
+            this(qrResults, textStks, typedStks, ocrStks, normalizedText, word2grams, imageHashes, ocrExtractedText, warnings, ocrPages, List.of());
         }
 
         public List<QrResultDto> safeQrResults() {
@@ -95,10 +179,20 @@ public class AiWorkerClient {
         public List<String> safeWarnings() {
             return warnings != null ? warnings : List.of();
         }
+
+        public List<OcrPageExtractDto> safeOcrPages() {
+            return ocrPages != null ? ocrPages : List.of();
+        }
+
+        public List<QrObservationExtractDto> safeQrObservations() {
+            return qrObservations != null ? qrObservations : List.of();
+        }
     }
 
     // Compatible with both contract spec and Long's current ai/app/main.py payload
-    public record WorkerAiDetails(String status, List<String> checks, List<Object> links) {}
+    public record WorkerAiLink(String url, String published, String label) {}
+
+    public record WorkerAiDetails(String status, List<String> checks, List<WorkerAiLink> links) {}
 
     public record AnalyzeAiResponse(
             String aiStatus,
@@ -108,22 +202,72 @@ public class AiWorkerClient {
             WorkerAiDetails ai) {
 
         public AiStatus resolvedStatus() {
-            if ("COMPLETED".equalsIgnoreCase(aiStatus) || "OK".equalsIgnoreCase(aiStatus)) {
+            String raw = effectiveStatusCode();
+            if ("COMPLETED".equalsIgnoreCase(raw) || "OK".equalsIgnoreCase(raw)) {
                 return AiStatus.COMPLETED;
             }
+            if ("OFF".equalsIgnoreCase(raw)
+                    || "NO_KEY".equalsIgnoreCase(raw)
+                    || "NO_TEXT".equalsIgnoreCase(raw)) {
+                return AiStatus.DISABLED;
+            }
+            if ("SKIPPED".equalsIgnoreCase(raw)) {
+                return AiStatus.SKIPPED_DETERMINISTIC_HIT;
+            }
             return AiStatus.UNAVAILABLE;
+        }
+
+        public String resolvedAiReason() {
+            String raw = effectiveStatusCode();
+            if ("COMPLETED".equalsIgnoreCase(raw) || "OK".equalsIgnoreCase(raw)) {
+                return "COMPLETED";
+            }
+            if ("OFF".equalsIgnoreCase(raw)) {
+                return "DISABLED";
+            }
+            if ("NO_KEY".equalsIgnoreCase(raw)) {
+                return "NOT_CONFIGURED";
+            }
+            if ("NO_TEXT".equalsIgnoreCase(raw)) {
+                return "INSUFFICIENT_TEXT";
+            }
+            if ("SKIPPED".equalsIgnoreCase(raw)) {
+                return "DETERMINISTIC_HIT";
+            }
+            return "TEMPORARY_ERROR";
+        }
+
+        private String effectiveStatusCode() {
+            if (aiStatus != null && !aiStatus.isBlank()) {
+                return aiStatus.trim();
+            }
+            if (ai != null && ai.status() != null && !ai.status().isBlank()) {
+                return ai.status().trim();
+            }
+            return "UNAVAILABLE";
         }
 
         public boolean hasContradiction() {
             return Boolean.TRUE.equals(hasContextContradiction);
         }
 
+        public List<String> advisoryChecks() {
+            if (ai != null && ai.checks() != null) {
+                return ai.checks();
+            }
+            return List.of();
+        }
+
+        public List<WorkerAiLink> advisoryLinks() {
+            if (ai != null && ai.links() != null) {
+                return ai.links();
+            }
+            return List.of();
+        }
+
         public String resolvedReasoning() {
             if (contradictionReasoning != null && !contradictionReasoning.isBlank()) {
                 return contradictionReasoning;
-            }
-            if (ai != null && ai.checks() != null && !ai.checks().isEmpty()) {
-                return String.join("; ", ai.checks());
             }
             return null;
         }
@@ -139,17 +283,171 @@ public class AiWorkerClient {
 
     public ExtractResponse extract(
             String text, String qrRawPayload, List<MultipartFile> images, boolean needOcr) {
+        List<String> payloads = (qrRawPayload != null && !qrRawPayload.isBlank())
+                ? List.of(qrRawPayload)
+                : List.of();
+        return extractMultiQr(text, payloads, images, needOcr);
+    }
+
+    public ExtractResponse extractMultiQr(
+            String text, List<String> qrRawPayloads, List<MultipartFile> images, boolean needOcr) {
         MultiValueMap<String, Object> body = new LinkedMultiValueMap<>();
         if (text != null && !text.isBlank()) {
             body.add("text", text);
         }
-        if (qrRawPayload != null && !qrRawPayload.isBlank()) {
-            body.add("qr_raw_payload", qrRawPayload);
+        if (qrRawPayloads != null) {
+            for (String payload : qrRawPayloads) {
+                if (payload != null && !payload.isBlank()) {
+                    body.add("qr_raw_payload", payload);
+                }
+            }
         }
         if (needOcr) {
             body.add("need_ocr", "true");
         }
         attachImages(body, images);
+        return postExtract(body);
+    }
+
+    public ExtractResponse extractFromBytes(
+            String text, String qrRawPayload, List<ImagePayload> images, boolean needOcr) {
+        List<ImagePayload> safeImages = images != null ? images : List.of();
+        if (safeImages.size() <= 3) {
+            MultiValueMap<String, Object> body = new LinkedMultiValueMap<>();
+            if (text != null && !text.isBlank()) {
+                body.add("text", text);
+            }
+            if (qrRawPayload != null && !qrRawPayload.isBlank()) {
+                body.add("qr_raw_payload", qrRawPayload);
+            }
+            if (needOcr || text == null || text.isBlank()) {
+                body.add("need_ocr", String.valueOf(needOcr));
+            }
+            attachByteImages(body, safeImages);
+            return postExtract(body);
+        }
+
+        List<QrResultDto> mergedQrResults = new ArrayList<>();
+        Set<String> seenQrKeys = new LinkedHashSet<>();
+        List<TextStkDto> mergedTextStks = new ArrayList<>();
+        List<TextStkDto> mergedTypedStks = new ArrayList<>();
+        List<TextStkDto> mergedOcrStks = new ArrayList<>();
+        List<String> mergedWord2Grams = new ArrayList<>();
+        List<ImageHashDto> mergedImageHashes = new ArrayList<>();
+        List<String> mergedWarnings = new ArrayList<>();
+        List<OcrPageExtractDto> mergedOcrPages = new ArrayList<>();
+        List<QrObservationExtractDto> mergedQrObs = new ArrayList<>();
+        StringBuilder mergedNormText = new StringBuilder();
+        StringBuilder mergedOcrText = new StringBuilder();
+
+        for (int start = 0; start < safeImages.size(); start += 3) {
+            int end = Math.min(safeImages.size(), start + 3);
+            List<ImagePayload> chunk = safeImages.subList(start, end);
+            MultiValueMap<String, Object> body = new LinkedMultiValueMap<>();
+            if (start == 0) {
+                if (text != null && !text.isBlank()) {
+                    body.add("text", text);
+                }
+                if (qrRawPayload != null && !qrRawPayload.isBlank()) {
+                    body.add("qr_raw_payload", qrRawPayload);
+                }
+            }
+            if (needOcr || start > 0 || text == null || text.isBlank()) {
+                body.add("need_ocr", String.valueOf(needOcr));
+            }
+            attachByteImages(body, chunk);
+            ExtractResponse part = postExtract(body);
+
+            if (start == 0) {
+                if (part.normalizedText() != null && !part.normalizedText().isBlank()) {
+                    mergedNormText.append(part.normalizedText());
+                }
+                mergedTypedStks.addAll(part.safeTypedStks());
+                mergedWord2Grams.addAll(part.safeWord2grams());
+            }
+            if (part.ocrExtractedText() != null && !part.ocrExtractedText().isBlank()) {
+                if (!mergedOcrText.isEmpty()) {
+                    mergedOcrText.append('\n');
+                }
+                mergedOcrText.append(part.ocrExtractedText());
+            }
+            for (QrResultDto qr : part.safeQrResults()) {
+                String k = (qr.bankBin() == null ? "" : qr.bankBin()) + "|" + (qr.normalizedStk() == null ? "" : qr.normalizedStk());
+                if (seenQrKeys.add(k)) {
+                    mergedQrResults.add(qr);
+                }
+            }
+            for (TextStkDto t : part.safeTextStks()) {
+                if (!mergedTextStks.contains(t)) {
+                    mergedTextStks.add(t);
+                }
+            }
+            for (TextStkDto o : part.safeOcrStks()) {
+                if (!mergedOcrStks.contains(o)) {
+                    mergedOcrStks.add(o);
+                }
+            }
+            for (ImageHashDto ih : part.safeImageHashes()) {
+                Integer shifted = ih.fileIndex() != null ? ih.fileIndex() + start : null;
+                mergedImageHashes.add(new ImageHashDto(shifted, ih.phashHex(), ih.dhashHex()));
+            }
+            for (OcrPageExtractDto page : part.safeOcrPages()) {
+                Integer shiftedIdx = page.fileIndex() != null ? page.fileIndex() + start : null;
+                List<QrObservationExtractDto> shiftedPageObs = new ArrayList<>();
+                for (QrObservationExtractDto obs : page.safeQrObservations()) {
+                    shiftedPageObs.add(shiftObservationFileIndex(obs, start));
+                }
+                mergedOcrPages.add(new OcrPageExtractDto(
+                        shiftedIdx, page.text(), page.ocrUnavailable(), page.safeOcrStks(), page.safeQrResults(), shiftedPageObs));
+            }
+            for (QrObservationExtractDto obs : part.safeQrObservations()) {
+                mergedQrObs.add(shiftObservationFileIndex(obs, start));
+            }
+            mergedWarnings.addAll(part.safeWarnings());
+        }
+
+        return new ExtractResponse(
+                List.copyOf(mergedQrResults),
+                List.copyOf(mergedTextStks),
+                List.copyOf(mergedTypedStks),
+                List.copyOf(mergedOcrStks),
+                mergedNormText.toString(),
+                List.copyOf(mergedWord2Grams),
+                List.copyOf(mergedImageHashes),
+                mergedOcrText.isEmpty() ? null : mergedOcrText.toString(),
+                List.copyOf(mergedWarnings),
+                List.copyOf(mergedOcrPages),
+                List.copyOf(mergedQrObs));
+    }
+
+    private static QrObservationExtractDto shiftObservationFileIndex(QrObservationExtractDto obs, int offset) {
+        if (offset == 0 || obs.fileIndex() == null) {
+            return obs;
+        }
+        int shifted = obs.fileIndex() + offset;
+        String newSourceId = "img:" + shifted;
+        return new QrObservationExtractDto(
+                newSourceId + ":qr:" + (obs.qrIndex() != null ? obs.qrIndex() : 0),
+                newSourceId,
+                obs.channel(),
+                shifted,
+                obs.qrIndex(),
+                obs.payloadType(),
+                obs.accountKind(),
+                obs.decoded(),
+                obs.crcValid(),
+                obs.statusCode(),
+                obs.reason(),
+                obs.bankBin(),
+                obs.bankName(),
+                obs.providerHint(),
+                obs.serviceCode(),
+                obs.normalizedStk(),
+                obs.maskedIdentifier(),
+                obs.targetKey());
+    }
+
+    private ExtractResponse postExtract(MultiValueMap<String, Object> body) {
 
         try {
             ExtractResponse response = aiWorkerRestClient.post()
@@ -243,6 +541,34 @@ public class AiWorkerClient {
                 throw new AppException(HttpStatus.BAD_REQUEST, "INVALID_IMAGE",
                         "Không thể đọc tệp hình ảnh tải lên.", false);
             }
+        }
+    }
+
+    private void attachByteImages(MultiValueMap<String, Object> body, List<ImagePayload> images) {
+        if (images == null || images.isEmpty()) {
+            return;
+        }
+        int idx = 0;
+        for (ImagePayload img : images) {
+            if (img == null || img.bytes() == null || img.bytes().length == 0) {
+                continue;
+            }
+            idx++;
+            String filename = (img.filename() != null && !img.filename().isBlank())
+                    ? img.filename()
+                    : "article_img_" + idx + ".jpg";
+            MediaType mediaType = img.contentType() != null
+                    ? MediaType.parseMediaType(img.contentType())
+                    : MediaType.IMAGE_JPEG;
+            ByteArrayResource resource = new ByteArrayResource(img.bytes()) {
+                @Override
+                public String getFilename() {
+                    return filename;
+                }
+            };
+            HttpHeaders headers = new HttpHeaders();
+            headers.setContentType(mediaType);
+            body.add("images", new HttpEntity<>(resource, headers));
         }
     }
 }

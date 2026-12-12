@@ -4,16 +4,13 @@ import Link from "next/link";
 import { usePathname } from "next/navigation";
 import {
   ShieldCheck,
-  SlidersHorizontal,
   BookOpen,
   ScanSearch,
 } from "lucide-react";
-import { useObservability } from "@/components/ObservabilityProvider";
 import { cn } from "@/lib/utils";
 
 export function AppHeader() {
   const pathname = usePathname();
-  const { enableAi, openDrawer } = useObservability();
 
   return (
     <header className="sticky top-0 z-30 h-14 border-b border-[#1f1b16]/10 bg-[#f7f4ee]/95 backdrop-blur-sm">
@@ -66,26 +63,6 @@ export function AppHeader() {
             <span className="hidden sm:inline">Kho chính thống</span>
             <span className="sm:hidden">Danh mục</span>
           </Link>
-
-          <button
-            type="button"
-            onClick={openDrawer}
-            title="Mở bảng kỹ thuật & bật/tắt tầng AI"
-            className="inline-flex h-9 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg border border-[#1f1b16]/10 bg-[#fdfbf7] px-2 text-[13px] font-medium text-[#1f1b16] transition-colors duration-150 ease-calm hover:bg-[#efe9df] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1d4ed8] sm:px-2.5"
-          >
-            <SlidersHorizontal
-              className="h-4 w-4 text-[#7b7266]"
-              strokeWidth={1.5}
-            />
-            <span className="hidden sm:inline">Kỹ thuật</span>
-            <span
-              className={cn(
-                "h-2 w-2 rounded-full",
-                enableAi ? "bg-[#1d4ed8]" : "bg-[#7b7266]"
-              )}
-              aria-label={enableAi ? "AI đang bật" : "AI đang tắt"}
-            />
-          </button>
         </nav>
       </div>
     </header>

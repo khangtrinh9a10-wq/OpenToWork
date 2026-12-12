@@ -82,7 +82,7 @@ python app.py --smoke         # Bật cả 3 dịch vụ, kiểm tra E2E rồi t
 
 Tệp mẫu được đặt tại [.env.example](.env.example). Sao chép thành `.env` ngay tại **thư mục gốc `OpenToWork/.env`** (đã được [.gitignore](.gitignore) chặn để không lộ lên GitHub).
 
-> **Mẹo chạy nhanh với `app.py`:** Bạn chỉ cần điền **`DATABASE_URL`** (để dùng DB test cho full stack) và tùy chọn **`GEMINI_API_KEY`** (bỏ trống vẫn chạy bình thường Layer 1: VietQR, OCR, đối chiếu DB). Khi chạy qua `app.py`, hàm `load_root_env()` tự tách `DATABASE_URL` (giữ nguyên tham số SSL như `sslmode=require` và thêm `prepareThreshold=0`) thành `SUPABASE_DB_URL`, `SUPABASE_DB_USER`, `SUPABASE_DB_PASSWORD` cho Backend Java (bỏ qua nếu các biến này còn để trống hoặc là placeholder).
+> **Mẹo chạy nhanh với `app.py`:** Bạn chỉ cần điền **`DATABASE_URL`** (để dùng DB test PostgreSQL 17 cho full stack; **không cần Docker, không cần GPU và không cần `GEMINI_API_KEY`** để chạy luồng chính gồm đọc link Thiện Nguyện/báo chí, VietQR, OCR 2 tầng và đối chiếu PostgreSQL). Khi chạy qua `app.py`, hàm `load_root_env()` tự tách `DATABASE_URL` (giữ nguyên tham số SSL như `sslmode=require` và thêm `prepareThreshold=0`) thành `SUPABASE_DB_URL`, `SUPABASE_DB_USER`, `SUPABASE_DB_PASSWORD` cho Backend Java. Công tắc **"Phân tích ngữ cảnh bằng Gemini"** mặc định tắt (`enable_ai=false`).
 
 ### Khởi tạo PostgreSQL cho bản clone sạch (chỉ áp dụng cho DB test)
 
@@ -106,8 +106,10 @@ Backend sử dụng `spring.jpa.hibernate.ddl-auto=validate` nên **không tự 
 | Biến môi trường | Bắt buộc? | Giá trị mẫu / Ý nghĩa |
 |---|---|---|
 | `DATABASE_URL` | **Có** (nối Supabase dùng chung) | `postgresql://postgres.<project-ref>:<DB_PASSWORD>@aws-1-ap-northeast-1.pooler.supabase.com:5432/postgres?sslmode=require` |
-| `GEMINI_API_KEY` | **Có** (nếu bật phân tích ngữ cảnh AI) | API key từ Google AI Studio. Nếu để trống, Layer 1 (VietQR, OCR, đối chiếu DB) vẫn hoạt động bình thường. |
+| `GEMINI_API_KEY` | **Không (tùy chọn)** | Bỏ trống vẫn chạy đầy đủ luồng chính (URL, VietQR, OCR, PostgreSQL). Chỉ cần khi bật công tắc *"Phân tích ngữ cảnh bằng Gemini"*. |
 | `GEMINI_MODEL` | Tùy chọn | Mặc định `gemini-3.1-flash-lite`. |
+| `DG_OCR_ARENA_STRATEGY` | Tùy chọn | Mặc định `kSameAsRequested` (giảm phân mảnh VRAM BFCArena trên GPU). |
+| `DG_OCR_DET_MEM_MB` / `DG_OCR_REC_MEM_MB` | Tùy chọn | Ghi đè hạn mức CUDA arena cho bộ phát hiện/nhận dạng chữ (mặc định tự chọn theo VRAM: `1024/1536` MiB trên GPU ≥ 5.5 GB, `768/1024` MiB trên GPU 4 GB). |
 | `SUPABASE_DB_URL` | Chỉ khi chạy Backend **riêng** | `jdbc:postgresql://aws-1-ap-northeast-1.pooler.supabase.com:5432/postgres?prepareThreshold=0` *(tự sinh nếu chạy `app.py`)* |
 | `SUPABASE_DB_USER` | Chỉ khi chạy Backend **riêng** | `postgres.<project-ref>` *(tự sinh nếu chạy `app.py`)* |
 | `SUPABASE_DB_PASSWORD` | Chỉ khi chạy Backend **riêng** | `<DB_PASSWORD>` *(tự sinh nếu chạy `app.py`)* |
@@ -178,9 +180,13 @@ Set-Location ai
 Set-Location ..\backend
 .\mvnw.cmd test
 
-# Frontend TypeScript
+# Frontend TypeScript & ESLint
 Set-Location ..\frontend
+npm ci
+npm run lint
 npm run typecheck
+npm test
+npm run build
 ```
 
 ---

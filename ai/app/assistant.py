@@ -16,6 +16,30 @@ from pydantic import BaseModel, ConfigDict, Field, StrictInt
 
 from .engine import ROOT, words
 
+_PLACEHOLDER_KEYS = frozenset(
+    {
+        "your_api_key",
+        "your-api-key",
+        "changeme",
+        "placeholder",
+        "demo",
+        "test",
+        "none",
+        "null",
+    }
+)
+
+
+def _is_placeholder_key(value: str) -> bool:
+    v = value.strip()
+    if not v:
+        return True
+    if v.lower() in _PLACEHOLDER_KEYS:
+        return True
+    if re.fullmatch(r"<[^>]+>", v):
+        return True
+    return bool(re.match(r"^(?:your[_-]|sample[_-]|example[_-])", v, re.IGNORECASE))
+
 
 def settings():
     file = {}
@@ -26,7 +50,10 @@ def settings():
     def get(key, fallback=""):
         return (os.getenv(key, file.get(key)) or fallback).strip()
 
-    return get("GEMINI_API_KEY"), get("GEMINI_MODEL", "gemini-3.1-flash-lite")
+    key = get("GEMINI_API_KEY")
+    if _is_placeholder_key(key):
+        key = ""
+    return key, get("GEMINI_MODEL", "gemini-3.1-flash-lite")
 
 
 def redact(text):
@@ -150,6 +177,14 @@ def assist(status, text, source, enabled):
     if status != "UNVERIFIED":
         return {"status": "SKIPPED", "links": [], "checks": []}
     cleaned = redact(text)
+    if not enabled:
+        if len(cleaned) < 15:
+            return {"status": "OFF", "links": [], "checks": []}
+        try:
+            choices = shortlist(cleaned, source)
+        except (OSError, ValueError, KeyError, csv.Error):
+            choices = []
+        return {"status": "OFF", "links": choices[:2], "checks": []}
     if len(cleaned) < 15:
         return {"status": "NO_TEXT", "links": [], "checks": []}
     try:
@@ -157,8 +192,6 @@ def assist(status, text, source, enabled):
     except (OSError, ValueError, KeyError, csv.Error):
         choices = []
     result = {"status": "OFF", "links": choices[:2], "checks": []}
-    if not enabled:
-        return result
     try:
         key, model = settings()
         if not key:

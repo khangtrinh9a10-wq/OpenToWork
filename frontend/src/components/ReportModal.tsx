@@ -146,7 +146,7 @@ export function ReportModal({
                 htmlFor="report-bin"
                 className="text-[13px] font-medium text-[#1f1b16]"
               >
-                Mã BIN ngân hàng (không bắt buộc)
+                Mã ngân hàng (không bắt buộc)
               </label>
               <input
                 id="report-bin"

@@ -16,6 +16,8 @@ import com.donateguard.campaign.VerifiedCampaignRepository;
 import com.donateguard.report.ReportedCloneRepository;
 import com.donateguard.scan.AiWorkerClient;
 import com.donateguard.scan.AiWorkerClient.ExtractResponse;
+import com.donateguard.scan.AiWorkerClient.QrObservationExtractDto;
+import com.donateguard.scan.AiWorkerClient.QrResultDto;
 import com.donateguard.scan.AiWorkerClient.TextStkDto;
 import com.donateguard.scan.CampaignCacheService;
 import com.donateguard.scan.MatcherService;
@@ -276,5 +278,79 @@ class BackendApplicationTests {
                         .param("text", "a".repeat(12_001)))
                 .andExpect(status().isBadRequest())
                 .andExpect(jsonPath("$.error_code").value("INVALID_INPUT"));
+    }
+
+    @Test
+    void defaultsEnableAiToFalseWhenOmittedAndRedactsShortStksInAuditLog() throws Exception {
+        when(aiWorkerClient.extract(any(), any(), anyList())).thenReturn(new ExtractResponse(
+                List.of(),
+                List.of(new TextStkDto("970422", "MB", "4123")),
+                "ho tro ca nhan stk 4123 mb",
+                List.of("ho tro"),
+                List.of(),
+                null,
+                List.of()));
+
+        mockMvc.perform(multipart("/api/v1/scans/verify")
+                        .param("text", "Hỗ trợ cá nhân STK MB 4123 năm 2025"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.risk_status").value("UNVERIFIED"))
+                .andExpect(jsonPath("$.ai_analysis.ai_status").value("DISABLED"))
+                .andExpect(jsonPath("$.ai_analysis.ai_reason").value("DISABLED"))
+                .andExpect(jsonPath("$.ai_analysis.retryable").value(false))
+                .andExpect(jsonPath("$.observability.ai_enabled_requested").value(false));
+
+        var savedLog = auditLogRepository.findAll().getFirst();
+        assertThat(savedLog.getRedactedTextSnippet()).doesNotContain("4123").contains("năm 2025");
+        assertThat(savedLog.getExtractedStksMasked()).containsExactly("****");
+    }
+
+    @Test
+    void bindsRepeatedQrPayloadsAndUrlsViaHttpMultipartWithoutCommaSplittingAndEnforcesLimits() throws Exception {
+        var vcbObs = new QrObservationExtractDto(
+                "raw:0:qr:0", "raw:0", "CAMERA_RAW", null, 0, "VIETQR_ACCOUNT", "BANK_ACCOUNT",
+                true, true, "PARSED_BANK_ACCOUNT", "", "970436", "Vietcombank", "Vietcombank",
+                "QRIBFTTA", "0011001932418", null, "BANK:970436:0011001932418");
+        var momoObs = new QrObservationExtractDto(
+                "raw:1:qr:1", "raw:1", "CAMERA_RAW", null, 1, "WALLET_VIETQR", "WALLET",
+                true, true, "UNSUPPORTED_WALLET_IDENTIFIER", "Đã đọc QR, chưa hỗ trợ đối chiếu định danh ví này.",
+                "971025", null, "MoMo", "QRIBFTTA", null, "Ví MoMo (định danh đã che)", "WALLET:971025:abc123def456");
+        when(aiWorkerClient.extractMultiQr(any(), anyList(), anyList(), org.mockito.ArgumentMatchers.anyBoolean()))
+                .thenReturn(new ExtractResponse(
+                        List.of(new QrResultDto("q", true, "970436", "Vietcombank", "0011001932418", "QRIBFTTA", null)),
+                        List.of(), List.of(), List.of(), "", List.of(), List.of(), null, List.of(), List.of(),
+                        List.of(vcbObs, momoObs)));
+
+        // Repeated qr_raw_payload with commas inside payload must NOT split on comma
+        mockMvc.perform(multipart("/api/v1/scans/verify")
+                        .param("qr_raw_payload", "000201_VCB,PART1")
+                        .param("qr_raw_payload", "000201_MOMO,PART2"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.risk_status").value("UNVERIFIED"))
+                .andExpect(jsonPath("$.coverage.qr_detected_count").value(2))
+                .andExpect(jsonPath("$.coverage.qr_verified_target_count").value(1))
+                .andExpect(jsonPath("$.coverage.qr_unprocessed_count").value(1))
+                .andExpect(jsonPath("$.qr_observations[1].provider_hint").value("MoMo"));
+
+        // Repeated url fields with commas in path & explicit_url_selection=true
+        mockMvc.perform(multipart("/api/v1/scans/verify")
+                        .param("url", "https://unknown-one.example.com/a,b")
+                        .param("url", "https://unknown-two.example.com/c,d")
+                        .param("explicit_url_selection", "true"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.risk_status").value("UNVERIFIED"))
+                .andExpect(jsonPath("$.source_articles.length()").value(2))
+                .andExpect(jsonPath("$.source_articles[0].domain").value("unknown-one.example.com"))
+                .andExpect(jsonPath("$.source_articles[1].domain").value("unknown-two.example.com"));
+
+        // Over 3 URLs rejected with 400 TOO_MANY_URLS (no silent truncation)
+        mockMvc.perform(multipart("/api/v1/scans/verify")
+                        .param("url", "https://example.com/1")
+                        .param("url", "https://example.com/2")
+                        .param("url", "https://example.com/3")
+                        .param("url", "https://example.com/4")
+                        .param("explicit_url_selection", "true"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.error_code").value("TOO_MANY_URLS"));
     }
 }

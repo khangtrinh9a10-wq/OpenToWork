@@ -38,7 +38,81 @@ public class CampaignCacheService {
     public record CacheSnapshot(
             List<OfficialWhitelist> whitelists,
             List<IndexedCampaign> campaigns,
-            Map<String, Double> idf) {
+            Map<String, Double> idf,
+            Map<String, Set<String>> accountOrgIds) {
+
+        public CacheSnapshot(
+                List<OfficialWhitelist> whitelists,
+                List<IndexedCampaign> campaigns,
+                Map<String, Double> idf) {
+            this(whitelists, campaigns, idf, buildAccountOrgMap(whitelists, campaigns));
+        }
+
+        private static String accountKey(String bankBin, String normalizedStk) {
+            return bankBin.trim() + "|" + normalizedStk.trim();
+        }
+
+        private static Map<String, Set<String>> buildAccountOrgMap(
+                List<OfficialWhitelist> whitelists, List<IndexedCampaign> campaigns) {
+            Map<String, Set<String>> map = new HashMap<>();
+            if (whitelists != null) {
+                for (OfficialWhitelist w : whitelists) {
+                    if (isValidBankBin(w.getBankBin())
+                            && w.getNormalizedStk() != null
+                            && !w.getNormalizedStk().isBlank()
+                            && w.getOrganizationId() != null
+                            && !w.getOrganizationId().isBlank()) {
+                        map.computeIfAbsent(accountKey(w.getBankBin(), w.getNormalizedStk()), k -> new HashSet<>())
+                                .add(w.getOrganizationId().trim());
+                    }
+                }
+            }
+            if (campaigns != null) {
+                for (IndexedCampaign ic : campaigns) {
+                    VerifiedCampaign c = ic.campaign();
+                    if (c == null || c.getVerifiedAccounts() == null || c.getVerifiedAccounts().isEmpty()) {
+                        continue;
+                    }
+                    Set<String> resolvedCampaignOrgs = new HashSet<>();
+                    for (VerifiedAccountJson acc : c.getVerifiedAccounts()) {
+                        if (!isValidBankBin(acc.bankBin())
+                                || acc.normalizedStk() == null
+                                || acc.normalizedStk().isBlank()) {
+                            continue;
+                        }
+                        if (acc.organizationId() != null && !acc.organizationId().isBlank()) {
+                            String explicitOrg = acc.organizationId().trim();
+                            resolvedCampaignOrgs.add(explicitOrg);
+                            map.computeIfAbsent(accountKey(acc.bankBin(), acc.normalizedStk()), k -> new HashSet<>())
+                                    .add(explicitOrg);
+                        }
+                        Set<String> wlOrgs = map.get(accountKey(acc.bankBin(), acc.normalizedStk()));
+                        if (wlOrgs != null) {
+                            resolvedCampaignOrgs.addAll(wlOrgs);
+                        }
+                    }
+                    // Only propagate organization linkage across campaign accounts when the campaign maps to
+                    // exactly one verified organization from its whitelist/account records (never from title).
+                    if (resolvedCampaignOrgs.size() == 1) {
+                        String singleOrg = resolvedCampaignOrgs.iterator().next();
+                        for (VerifiedAccountJson acc : c.getVerifiedAccounts()) {
+                            if (isValidBankBin(acc.bankBin())
+                                    && acc.normalizedStk() != null
+                                    && !acc.normalizedStk().isBlank()) {
+                                map.computeIfAbsent(
+                                        accountKey(acc.bankBin(), acc.normalizedStk()),
+                                        k -> new HashSet<>()).add(singleOrg);
+                            }
+                        }
+                    }
+                }
+            }
+            Map<String, Set<String>> frozen = new HashMap<>(map.size());
+            for (Map.Entry<String, Set<String>> entry : map.entrySet()) {
+                frozen.put(entry.getKey(), Set.copyOf(entry.getValue()));
+            }
+            return Map.copyOf(frozen);
+        }
 
         public boolean matchesOfficialAccount(String bankBin, String normalizedStk) {
             if (normalizedStk == null || normalizedStk.isBlank() || !isValidBankBin(bankBin)) {
@@ -107,11 +181,35 @@ public class CampaignCacheService {
             return null;
         }
 
-        public Set<String> findOrganizationIds(String bankBin, String normalizedStk) {
-            Set<String> orgIds = new HashSet<>();
+        public String findPrimaryOrganizationName(String bankBin, String normalizedStk) {
             if (!isValidBankBin(bankBin) || normalizedStk == null || normalizedStk.isBlank()) {
-                return orgIds;
+                return null;
             }
+            for (OfficialWhitelist w : whitelists) {
+                if (accountEquals(bankBin, normalizedStk, w.getBankBin(), w.getNormalizedStk())
+                        && w.getOrganizationName() != null
+                        && !w.getOrganizationName().isBlank()) {
+                    return w.getOrganizationName().trim();
+                }
+            }
+            for (IndexedCampaign ic : campaigns) {
+                VerifiedCampaign c = ic.campaign();
+                if (c != null && campaignHasAccount(c, bankBin, normalizedStk)
+                        && c.getSourceName() != null && !c.getSourceName().isBlank()) {
+                    return c.getSourceName().trim();
+                }
+            }
+            return null;
+        }
+
+        public Set<String> findOrganizationIds(String bankBin, String normalizedStk) {
+            if (!isValidBankBin(bankBin) || normalizedStk == null || normalizedStk.isBlank()) {
+                return Set.of();
+            }
+            if (accountOrgIds != null) {
+                return accountOrgIds.getOrDefault(accountKey(bankBin, normalizedStk), Set.of());
+            }
+            Set<String> orgIds = new HashSet<>();
             for (OfficialWhitelist w : whitelists) {
                 if (accountEquals(bankBin, normalizedStk, w.getBankBin(), w.getNormalizedStk())) {
                     orgIds.add(w.getOrganizationId());
@@ -210,7 +308,7 @@ public class CampaignCacheService {
         return built;
     }
 
-    static CacheSnapshot buildSnapshot(List<OfficialWhitelist> whitelists, List<VerifiedCampaign> campaigns) {
+    public static CacheSnapshot buildSnapshot(List<OfficialWhitelist> whitelists, List<VerifiedCampaign> campaigns) {
         List<List<String>> docGrams = new ArrayList<>(campaigns.size());
         Map<String, Integer> docFreq = new HashMap<>();
 

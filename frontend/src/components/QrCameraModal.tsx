@@ -64,6 +64,7 @@ export default function QrCameraModal({
   const containerId = `qr-reader-${rawId.replace(/:/g, "")}`;
   const containerRef = useRef<HTMLDivElement | null>(null);
   const startedRef = useRef(false);
+  const decodedThisSessionRef = useRef(false);
   const scannerRef = useRef<Html5QrcodeLike | null>(null);
   const onDecodedRef = useRef(onDecoded);
   onDecodedRef.current = onDecoded;
@@ -103,6 +104,8 @@ export default function QrCameraModal({
     if (!open) return;
 
     let cancelled = false;
+    decodedThisSessionRef.current = false;
+    const containerEl = containerRef.current;
     setCameraError(null);
     setStarting(true);
 
@@ -138,11 +141,12 @@ export default function QrCameraModal({
             aspectRatio: 1,
           },
           (decodedText: string) => {
-            if (cancelled) return;
+            if (cancelled || decodedThisSessionRef.current) return;
+            decodedThisSessionRef.current = true;
             const instance = scannerRef.current;
             scannerRef.current = null;
             startedRef.current = false;
-            stopCameraSafely(instance, containerRef.current);
+            stopCameraSafely(instance, containerRef.current ?? containerEl);
             onDecodedRef.current(decodedText);
           },
           () => {
@@ -155,7 +159,7 @@ export default function QrCameraModal({
           const instance = scannerRef.current;
           scannerRef.current = null;
           startedRef.current = false;
-          stopCameraSafely(instance, containerRef.current);
+          stopCameraSafely(instance, containerRef.current ?? containerEl);
           return;
         }
 
@@ -165,7 +169,7 @@ export default function QrCameraModal({
         const instance = scannerRef.current;
         scannerRef.current = null;
         startedRef.current = false;
-        stopCameraSafely(instance, containerRef.current);
+        stopCameraSafely(instance, containerRef.current ?? containerEl);
         setStarting(false);
 
         const message = err instanceof Error ? err.message : String(err ?? "");
@@ -191,7 +195,7 @@ export default function QrCameraModal({
       const instance = scannerRef.current;
       scannerRef.current = null;
       startedRef.current = false;
-      stopCameraSafely(instance, containerRef.current);
+      stopCameraSafely(instance, containerEl);
     };
   }, [open, containerId]);
 

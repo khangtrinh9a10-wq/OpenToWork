@@ -45,3 +45,42 @@ app:
     allowed-origins: ${CORS_ALLOWED_ORIGINS:http://localhost:3000,https://donateguard-vn.vercel.app}
   security:
     ip-hash-salt: ${IP_HASH_SALT:donateguard-local-dev-salt}
+  url-reader:
+    allowed-page-hosts:
+      - thiennguyen.app
+      - quyhyvong.com
+      - www.quyhyvong.com
+      - redcross.org.vn
+      - www.redcross.org.vn
+      - mattran.org.vn
+      - m.mattran.org.vn
+      - www.mattran.org.vn
+      - baochinhphu.vn
+      - www.baochinhphu.vn
+      - vnexpress.net
+      - tuoitre.vn
+      - thanhnien.vn
+      - dantri.com.vn
+      - vietnamnet.vn
+    allowed-image-host-suffixes:
+      - thiennguyen.app
+      - .thiennguyen.app
+      - quyhyvong.com
+      - .quyhyvong.com
+      - redcross.org.vn
+      - .redcross.org.vn
+      - mattran.org.vn
+      - .mattran.org.vn
+      - baochinhphu.vn
+      - .baochinhphu.vn
+      - .cdnchinhphu.vn
+      - vnexpress.net
+      - .vnecdn.net
+      - tuoitre.vn
+      - .tuoitre.vn
+      - thanhnien.vn
+      - .thanhnien.vn
+      - dantri.com.vn
+      - .dantri.com.vn
+      - vietnamnet.vn
+      - .vnncdn.net

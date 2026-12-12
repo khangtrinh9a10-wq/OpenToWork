@@ -13,7 +13,17 @@ public final class CampaignDto {
             @JsonProperty("bank_bin") String bankBin,
             @JsonProperty("bank_name") String bankName,
             @JsonProperty("normalized_stk") String normalizedStk,
-            @JsonProperty("account_holder") String accountHolder) {}
+            @JsonProperty("account_holder") String accountHolder,
+            @JsonProperty("organization_id") String organizationId) {
+
+        public VerifiedAccountJson(
+                String bankBin,
+                String bankName,
+                String normalizedStk,
+                String accountHolder) {
+            this(bankBin, bankName, normalizedStk, accountHolder, null);
+        }
+    }
 
     public record VerifiedCampaignSummary(
             Long id,

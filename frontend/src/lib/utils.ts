@@ -35,28 +35,202 @@ export function formatIsoDateVi(isoString: string | null | undefined): string | 
 
 export const FLAG_LABELS: Record<FlagCode, string> = {
   ACCOUNT_SWAP_DETECTED: "Khớp nội dung gốc nhưng lệch số tài khoản",
-  QR_TEXT_ACCOUNT_MISMATCH: "Số tài khoản trong QR khác văn bản bài đăng",
-  QR_CRC_INVALID: "Mã QR sai checksum CRC-16",
+  QR_TEXT_ACCOUNT_MISMATCH: "Số tài khoản trong mã QR khác văn bản bài đăng",
+  QR_CRC_INVALID: "Mã QR bị lỗi hoặc sai mã kiểm tra",
   ORG_IMPERSONATION: "Nghi mạo danh tổ chức thiện nguyện",
   CONFIRMED_SCAM_STK: "Số tài khoản thuộc danh sách cảnh báo đã xác nhận",
   IMAGE_MATCH_ONLY: "Chỉ trùng hình ảnh với chiến dịch gốc",
   COMMUNITY_FLAGGED: "Số tài khoản có nhiều báo cáo nghi vấn từ cộng đồng",
-  AI_CONTEXT_CONTRADICTION: "Phát hiện mâu thuẫn ngữ cảnh từ tầng phân tích AI",
-  OCR_FALLBACK_USED: "Đã đọc văn bản từ ảnh bằng OCR dự phòng",
+  AI_CONTEXT_CONTRADICTION: "Phát hiện điểm bất nhất trong ngữ cảnh bài viết",
+  OCR_FALLBACK_USED: "Đã đọc chữ từ ảnh đính kèm",
+  CAMPAIGN_CLOSED: "Chiến dịch đã kết thúc tiếp nhận",
+};
+
+export const ACCOUNT_SOURCE_LABELS: Record<string, string> = {
+  QR: "Mã QR",
+  TEXT: "Nội dung bạn nhập",
+  OCR: "Chữ đọc từ ảnh",
+  ARTICLE_TEXT: "Nội dung trang web",
+  ARTICLE_OCR: "Chữ đọc từ ảnh trên trang",
+  ARTICLE_QR: "Mã QR trên trang",
+  ARTICLE_STRUCTURED: "Thông tin tài khoản trên trang",
+};
+
+export const QR_PAYLOAD_TYPE_LABELS: Record<string, string> = {
+  VIETQR_ACCOUNT: "Mã QR tài khoản ngân hàng",
+  WALLET_VIETQR: "Mã QR ví điện tử",
+  VIETQR_OTHER: "Mã QR thanh toán khác",
+  NON_PAYMENT_URL: "Mã QR chứa liên kết web",
+  NON_PAYMENT_TEXT: "Mã QR văn bản thường",
+  MALFORMED_EMV: "Mã QR bị lỗi",
+};
+
+export const ADVISORY_CHECK_LABELS: Record<string, string> = {
+  ORGANIZER: "Đơn vị đứng ra kêu gọi",
+  DATES: "Thời hạn tiếp nhận",
+  BENEFICIARY: "Người thụ hưởng / địa chỉ nhận",
+  URGENCY: "Dấu hiệu thúc giục chuyển tiền gấp",
+  LOCATION: "Địa điểm xảy ra sự việc",
 };
 
 export const AI_STATUS_LABELS = {
   SKIPPED_DETERMINISTIC_HIT: "Bỏ qua (Tầng xác định đã chốt)",
   COMPLETED: "Đã hoàn tất",
-  DISABLED: "Đã tắt thủ công",
+  DISABLED: "Đã tắt",
   UNAVAILABLE: "Tạm thời không phản hồi",
 } as const;
+
+const TRACKING_QUERY_KEYS =
+  /^(?:fbclid|gclid|dclid|msclkid|mibextid|zarsrc|mc_cid|mc_eid|_ga|_gl|utm_[a-z0-9_]+)$/i;
+
+export const MAX_SCAN_URLS = 3;
+export const MAX_CAMERA_QR_COUNT = 6;
+
+export interface NormalizedUrlItem {
+  canonicalUrl: string;
+  domain: string;
+  displayPath: string;
+  rawMatches: string[];
+}
+
+export function extractUrlsFromText(raw: string): string[] {
+  if (!raw || !raw.trim()) return [];
+  const matches = raw.match(/https?:\/\/[^\s<>"'()]+/gi) ?? [];
+  const cleaned: string[] = [];
+  for (const m of matches) {
+    const trimmed = m.replace(/[),.;!?]+$/, "");
+    if (trimmed && !cleaned.includes(trimmed)) {
+      cleaned.push(trimmed);
+    }
+  }
+  return cleaned;
+}
+
+export function normalizeUrlForDedupe(rawUrl: string): string | null {
+  const trimmed = rawUrl.trim().replace(/[),.;!?"'\]>]+$/, "");
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+      return null;
+    }
+    parsed.hash = "";
+    const host = parsed.hostname.toLowerCase();
+    if (host === "thiennguyen.app" && /^\/donate-target\/[0-9]+\/?$/.test(parsed.pathname)) {
+      parsed.pathname = parsed.pathname.replace(/\/+$/, "");
+      parsed.search = "";
+      return parsed.toString();
+    }
+    const kept = new URLSearchParams();
+    for (const [k, v] of parsed.searchParams.entries()) {
+      if (!TRACKING_QUERY_KEYS.test(k)) {
+        kept.append(k, v);
+      }
+    }
+    const qs = kept.toString();
+    parsed.search = qs ? `?${qs}` : "";
+    return parsed.toString();
+  } catch {
+    return null;
+  }
+}
+
+export function extractNormalizedUrls(raw: string): NormalizedUrlItem[] {
+  const rawMatches = extractUrlsFromText(raw);
+  const byCanonical = new Map<string, NormalizedUrlItem>();
+  for (const rawMatch of rawMatches) {
+    const canonicalUrl = normalizeUrlForDedupe(rawMatch);
+    if (!canonicalUrl) continue;
+    const existing = byCanonical.get(canonicalUrl);
+    if (existing) {
+      if (!existing.rawMatches.includes(rawMatch)) {
+        existing.rawMatches.push(rawMatch);
+      }
+      continue;
+    }
+    try {
+      const parsed = new URL(canonicalUrl);
+      const pathAndQuery = `${parsed.pathname || "/"}${parsed.search || ""}`;
+      byCanonical.set(canonicalUrl, {
+        canonicalUrl,
+        domain: parsed.hostname.toLowerCase(),
+        displayPath: pathAndQuery.length > 64 ? `${pathAndQuery.slice(0, 61)}...` : pathAndQuery,
+        rawMatches: [rawMatch],
+      });
+    } catch {
+      // ignore invalid URL
+    }
+  }
+  return Array.from(byCanonical.values());
+}
+
+export function stripUrlsFromCaption(raw: string): string {
+  if (!raw || !raw.trim()) return "";
+  return raw
+    .replace(/https?:\/\/[^\s<>"'()]+/gi, " ")
+    .replace(/[ \t]+/g, " ")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+}
+
+export function isStandaloneUrlText(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (!trimmed || /\s/.test(trimmed)) return false;
+  const urls = extractUrlsFromText(trimmed);
+  return urls.length === 1 && urls[0] === trimmed;
+}
+
+export function getUrlDomain(rawUrl: string): string | null {
+  try {
+    const parsed = new URL(rawUrl.trim());
+    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return null;
+    return parsed.hostname.toLowerCase();
+  } catch {
+    return null;
+  }
+}
+
+export function stripTrackingParamsForPreview(rawUrl: string): string {
+  try {
+    const parsed = new URL(rawUrl.trim());
+    parsed.hash = "";
+    const host = parsed.hostname.toLowerCase();
+    if (host === "thiennguyen.app" && /^\/donate-target\/[0-9]+\/?$/.test(parsed.pathname)) {
+      parsed.search = "";
+      return parsed.toString();
+    }
+    const kept = new URLSearchParams();
+    for (const [k, v] of parsed.searchParams.entries()) {
+      if (!TRACKING_QUERY_KEYS.test(k)) {
+        kept.append(k, v);
+      }
+    }
+    const qs = kept.toString();
+    parsed.search = qs ? `?${qs}` : "";
+    return parsed.toString();
+  } catch {
+    return rawUrl.trim();
+  }
+}
+
+export function formatVndAmount(amount: number): string {
+  return `${new Intl.NumberFormat("vi-VN").format(amount)} VNĐ`;
+}
 
 export interface StructuredOcrInfo {
   provider: string | null;
   accountName: string | null;
+  accountNameUnverified?: boolean;
   accountNumber: string | null;
   isAmbiguousMultiSource: boolean;
+}
+
+export interface StructuredOcrOptions {
+  qrObservationsForPage?: Array<{
+    account_kind?: string;
+    provider_hint?: string | null;
+    status_code?: string;
+  }>;
 }
 
 export function normalizeViLabelKey(raw: string): string {
@@ -134,6 +308,30 @@ const NON_STK_LINE_RE =
 const HOLDER_NOISE_VALUE_RE =
   /^(?:vietqr|napas|napas\s*247|chuyen\s*khoan|thong\s*tin\s*chuyen\s*khoan|noi\s*dung\s*chuyen\s*khoan)$/i;
 
+const MOMO_UNLABELED_NAME_BLOCKLIST_RE =
+  /\b(?:momo|vi\s*momo|nhan\s*tien|chuyen\s*tien|quet\s*ma|vietqr|napas|hotline|ho\s*tro|lien\s*he|luu\s*anh|chia\s*se|thong\s*tin|tai\s*khoan|ung\s*ho|quyen\s*gop|tu\s*thien|dong\s*gop|mien\s*phi|an\s*toan|bao\s*mat|thanh\s*toan|ma\s*qr|qr\s*code|ngan\s*hang|vietcombank|mb\s*bank|mbbank|tpbank|bidv|agribank|techcombank|sacombank|acb|vpbank|vib|zalopay|vnpay)\b/i;
+
+function isValidMomoAdjacentNameCandidate(line: string): boolean {
+  const trimmed = line.trim();
+  if (trimmed.length < 4 || trimmed.length > 60) return false;
+  if (/\d|[*xX•:：/\\@#$%&+=?!]/.test(trimmed)) return false;
+  if (!/^[A-Za-zÀ-ỹĐđ\s.-]+$/.test(trimmed)) return false;
+  const words = trimmed.split(/\s+/).filter(Boolean);
+  if (words.length < 2 || words.length > 6) return false;
+  const norm = normalizeViLabelKey(trimmed);
+  if (
+    !norm ||
+    HOLDER_NOISE_VALUE_RE.test(norm) ||
+    MOMO_UNLABELED_NAME_BLOCKLIST_RE.test(norm) ||
+    CLEAN_HOLDER_LABEL_KEYS.has(norm) ||
+    NARROW_OCR_HOLDER_LABEL_KEYS.has(norm) ||
+    STK_LABEL_KEYS.has(norm)
+  ) {
+    return false;
+  }
+  return true;
+}
+
 function splitLabelAndValue(line: string): { rawLabel: string; rawValue: string } | null {
   const colonIdx = line.search(/[:：]/);
   if (colonIdx > 0) {
@@ -190,7 +388,8 @@ export function parseStructuredOcr(
     bank_name: string | null;
     normalized_stk: string;
     qr_crc_valid?: boolean | null;
-  }>
+  }>,
+  options?: StructuredOcrOptions
 ): StructuredOcrInfo {
   const lines = rawOcrText
     .split(/\r?\n/)
@@ -278,6 +477,7 @@ export function parseStructuredOcr(
 
   // 3. Số tài khoản từ OCR (ưu tiên giữ tiền tố/hậu tố che như 001****602, hoặc STK có nhãn trong ảnh / source=OCR)
   const foundStks: string[] = [];
+  const maskedLineIndices: number[] = [];
   for (const acc of ocrOnlyAccounts) {
     if (acc.normalized_stk && !foundStks.includes(acc.normalized_stk)) {
       foundStks.push(acc.normalized_stk);
@@ -290,13 +490,14 @@ export function parseStructuredOcr(
     if (NON_STK_LINE_RE.test(normLine)) continue;
 
     const maskedMatch = line.match(
-      /(?:\b\d{1,8}[*xX•]{2,}\d{1,8}\b|[*xX•]{3,}\d{2,8}\b)/
+      /(?:\b\d{1,8}[*xX•]{2,}\d{1,8}\b|[*xX•]{3,}\d{2,8}\b|\b\d{2,4}[*xX•]{2,}\b)/
     );
     if (maskedMatch) {
       const cleanedMasked = maskedMatch[0].replace(/\s+/g, "");
       if (!foundStks.includes(cleanedMasked)) {
         foundStks.push(cleanedMasked);
       }
+      maskedLineIndices.push(i);
       continue;
     }
 
@@ -333,12 +534,48 @@ export function parseStructuredOcr(
   }
 
   const accountNumber: string | null = foundStks[0] ?? null;
+  const qrObsForPage = options?.qrObservationsForPage ?? [];
+  const hasSingleMoMoQr =
+    qrObsForPage.length === 1 &&
+    qrObsForPage[0].account_kind === "WALLET" &&
+    normalizeViLabelKey(qrObsForPage[0].provider_hint ?? "") === "momo";
+  const hasNoConflictingBank =
+    distinctProviders.size === 0 ||
+    (distinctProviders.size === 1 && distinctProviders.has("momo"));
+  const hasSingleMoMoEvidence =
+    hasNoConflictingBank &&
+    (distinctProviders.has("momo") || hasSingleMoMoQr) &&
+    qrObsForPage.length <= 1;
+
+  let resolvedAccountName = accountName;
+  let accountNameUnverified = false;
   const isAmbiguousMultiSource =
     distinctProviders.size >= 2 || foundStks.length >= 2 || foundHolders.length >= 2;
 
+  if (
+    !resolvedAccountName &&
+    !isAmbiguousMultiSource &&
+    hasSingleMoMoEvidence &&
+    maskedLineIndices.length === 1 &&
+    foundStks.length === 1
+  ) {
+    const maskedIdx = maskedLineIndices[0];
+    if (maskedIdx > 0) {
+      const adjacentLine = lines[maskedIdx - 1];
+      if (!splitLabelAndValue(adjacentLine) && isValidMomoAdjacentNameCandidate(adjacentLine)) {
+        resolvedAccountName = adjacentLine.trim();
+        accountNameUnverified = true;
+      }
+    }
+  }
+
+  const effectiveProvider =
+    provider ?? (hasSingleMoMoQr ? "MoMo" : null);
+
   return {
-    provider: isAmbiguousMultiSource ? null : provider,
-    accountName: isAmbiguousMultiSource ? null : accountName,
+    provider: isAmbiguousMultiSource ? null : effectiveProvider,
+    accountName: isAmbiguousMultiSource ? null : resolvedAccountName,
+    accountNameUnverified: isAmbiguousMultiSource ? false : accountNameUnverified,
     accountNumber: isAmbiguousMultiSource ? null : accountNumber,
     isAmbiguousMultiSource,
   };

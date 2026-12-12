@@ -11,6 +11,7 @@ import logging
 import math
 import os
 import re
+import subprocess
 import sys
 import threading
 import weakref
@@ -32,11 +33,13 @@ _CUDA_EXECUTOR: ThreadPoolExecutor | None = None
 _ENGINE_GEN = 0
 _CUDA_PRELOADED = False
 _DLL_HANDLES: list[object] = []
+_PROBED_VRAM_MIB: int | None = None
+_VRAM_PROBED = False
 
-_DET_MEM_LIMIT_BYTES = 512 * 1024 * 1024
+_DET_MEM_LIMIT_BYTES = 1024 * 1024 * 1024
 _REC_MEM_LIMIT_BYTES = 1536 * 1024 * 1024
 _DEFAULT_BATCH_SIZE = 4
-_DEFAULT_ARENA_STRATEGY = "kNextPowerOfTwo"
+_DEFAULT_ARENA_STRATEGY = "kSameAsRequested"
 
 try:
     from rapidocr.inference_engine.onnxruntime.main import (
@@ -83,9 +86,61 @@ _STATE: dict[str, object] = {
     "providers": {},
     "cuda_ep_options": {},
     "fallback_reason": None,
+    "fallback_count": 0,
+    "det_mem_limit_mib": None,
+    "rec_mem_limit_mib": None,
     "engine": "rapidocr",
     "tesserocr_available": False,
 }
+
+
+def _probe_gpu_vram_mib() -> int | None:
+    global _PROBED_VRAM_MIB, _VRAM_PROBED
+    if _VRAM_PROBED:
+        return _PROBED_VRAM_MIB
+    try:
+        proc = subprocess.run(
+            ["nvidia-smi", "--query-gpu=memory.total", "--format=csv,noheader,nounits"],
+            capture_output=True,
+            text=True,
+            timeout=3,
+            check=False,
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            first = proc.stdout.strip().splitlines()[0].strip()
+            _PROBED_VRAM_MIB = int(float(first))
+    except (OSError, subprocess.SubprocessError, ValueError):
+        _PROBED_VRAM_MIB = None
+    _VRAM_PROBED = True
+    return _PROBED_VRAM_MIB
+
+
+def _parse_mem_env_bytes(env_name: str, default_bytes: int) -> int:
+    raw = os.getenv(env_name, "").strip()
+    if not raw:
+        return default_bytes
+    val = int(raw)
+    if val < 128 or val > 16384:
+        raise ValueError(f"Unsupported {env_name} value (expected 128..16384 MiB): {val!r}")
+    return val * 1024 * 1024
+
+
+def resolve_cuda_mem_budgets() -> tuple[int, int]:
+    """Select adaptive Det/Rec CUDA arena limits (bytes) from env overrides or GPU VRAM."""
+    vram_mib = _probe_gpu_vram_mib()
+    if vram_mib is not None and vram_mib >= 5500:
+        default_det = 1024 * 1024 * 1024
+        default_rec = 1536 * 1024 * 1024
+    elif vram_mib is not None and vram_mib >= 3072:
+        default_det = 768 * 1024 * 1024
+        default_rec = 1024 * 1024 * 1024
+    else:
+        default_det = 512 * 1024 * 1024
+        default_rec = 1024 * 1024 * 1024
+    return (
+        _parse_mem_env_bytes("DG_OCR_DET_MEM_MB", default_det),
+        _parse_mem_env_bytes("DG_OCR_REC_MEM_MB", default_rec),
+    )
 
 
 def requested_device() -> str:
@@ -122,6 +177,9 @@ def runtime_status() -> dict[str, object]:
             "providers": dict(_STATE["providers"]),  # type: ignore[arg-type]
             "cuda_ep_options": dict(_STATE["cuda_ep_options"]),  # type: ignore[arg-type]
             "fallback_reason": _STATE["fallback_reason"],
+            "fallback_count": int(_STATE.get("fallback_count") or 0),
+            "det_mem_limit_mib": _STATE.get("det_mem_limit_mib"),
+            "rec_mem_limit_mib": _STATE.get("rec_mem_limit_mib"),
             "engine": _STATE["engine"],
             "tesserocr_available": bool(_STATE["tesserocr_available"]),
         }
@@ -129,12 +187,14 @@ def runtime_status() -> dict[str, object]:
 
 def reset_runtime() -> None:
     """Reset cached OCR singleton state (intended for unit tests)."""
-    global _RAPID_OCR, _RAPID_CONCURRENCY, _CUDA_EXECUTOR, _ENGINE_GEN
+    global _RAPID_OCR, _RAPID_CONCURRENCY, _CUDA_EXECUTOR, _ENGINE_GEN, _PROBED_VRAM_MIB, _VRAM_PROBED
     with _LOCK:
         _RAPID_OCR = None
         _RETIRED_ENGINE_REFS.clear()
         _RAPID_CONCURRENCY = None
         _ENGINE_GEN = 0
+        _PROBED_VRAM_MIB = None
+        _VRAM_PROBED = False
         if _CUDA_EXECUTOR is not None:
             _CUDA_EXECUTOR.shutdown(wait=False)
             _CUDA_EXECUTOR = None
@@ -148,6 +208,9 @@ def reset_runtime() -> None:
                 "providers": {},
                 "cuda_ep_options": {},
                 "fallback_reason": None,
+                "fallback_count": 0,
+                "det_mem_limit_mib": None,
+                "rec_mem_limit_mib": None,
                 "tesserocr_available": False,
             }
         )
@@ -288,6 +351,7 @@ def _build_rapidocr(*, use_cuda: bool):
         "Cls.cls_batch_num": batch_size,
         "Rec.rec_batch_num": batch_size,
     }
+    det_mem_bytes, rec_mem_bytes = resolve_cuda_mem_budgets() if use_cuda else (0, 0)
     if use_cuda:
         preload_cuda_dlls()
         arena_strategy = (
@@ -300,7 +364,7 @@ def _build_rapidocr(*, use_cuda: bool):
                 "EngineConfig.onnxruntime.cuda_ep_cfg.arena_extend_strategy": arena_strategy,
                 "EngineConfig.onnxruntime.cuda_ep_cfg.cudnn_conv_algo_search": "HEURISTIC",
                 "EngineConfig.onnxruntime.cuda_ep_cfg.cudnn_conv_use_max_workspace": "0",
-                "EngineConfig.onnxruntime.cuda_ep_cfg.gpu_mem_limit": _DET_MEM_LIMIT_BYTES,
+                "EngineConfig.onnxruntime.cuda_ep_cfg.gpu_mem_limit": det_mem_bytes,
             }
         )
     else:
@@ -331,11 +395,16 @@ def _build_rapidocr(*, use_cuda: bool):
         cls_cfg.model_root_dir = engine.cfg.Global.model_root_dir
         engine.text_cls = TextClassifier(cls_cfg)
 
-        # Size Det and Rec arenas separately so combined budget stays well below 6 GB VRAM.
-        engine.cfg.EngineConfig.onnxruntime.cuda_ep_cfg.gpu_mem_limit = _DET_MEM_LIMIT_BYTES
+        # Size Det and Rec arenas separately so combined budget fits cleanly on 4-6 GB GPUs.
+        engine.cfg.EngineConfig.onnxruntime.cuda_ep_cfg.gpu_mem_limit = det_mem_bytes
         engine._load_det_model()
-        engine.cfg.EngineConfig.onnxruntime.cuda_ep_cfg.gpu_mem_limit = _REC_MEM_LIMIT_BYTES
+        engine.cfg.EngineConfig.onnxruntime.cuda_ep_cfg.gpu_mem_limit = rec_mem_bytes
         engine._load_rec_model()
+        _STATE["det_mem_limit_mib"] = det_mem_bytes // (1024 * 1024)
+        _STATE["rec_mem_limit_mib"] = rec_mem_bytes // (1024 * 1024)
+    else:
+        _STATE["det_mem_limit_mib"] = None
+        _STATE["rec_mem_limit_mib"] = None
 
     # Run one lightweight synthetic warmup image so active EPs are verified.
     engine(_synthetic_warmup_array())
@@ -368,6 +437,7 @@ def _set_rapidocr_state(
     providers: dict[str, list[str]] | None = None,
     ep_opts: dict[str, dict[str, str]] | None = None,
     fallback_reason: str | None = None,
+    increment_fallback: bool = False,
 ) -> None:
     global _RAPID_OCR, _ENGINE_GEN
     if _RAPID_OCR is not None and _RAPID_OCR is not engine:
@@ -381,6 +451,8 @@ def _set_rapidocr_state(
     _RAPID_OCR = engine
     _ENGINE_GEN += 1
     limit = _configure_concurrency(active_device) if ready else 1
+    if increment_fallback:
+        _STATE["fallback_count"] = int(_STATE.get("fallback_count") or 0) + 1
     _STATE.update(
         {
             "ready": ready,
@@ -476,6 +548,7 @@ def _get_rapidocr():
                 providers=providers,
                 ep_opts=ep_opts,
                 fallback_reason=reason,
+                increment_fallback=True,
             )
             return _RAPID_OCR
         except (*_INFER_ERRORS, OSError, ImportError, ValueError) as cpu_exc:
@@ -699,6 +772,7 @@ def recognize_rapidocr(blob: bytes | None = None, *, image: Image.Image | None =
                             providers=providers,
                             ep_opts=ep_opts,
                             fallback_reason=reason,
+                            increment_fallback=True,
                         )
                         cpu_sem = _RAPID_CONCURRENCY
                 output = _invoke_rapidocr(

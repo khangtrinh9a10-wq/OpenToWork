@@ -11,6 +11,11 @@ import { ResultCard } from "@/components/ResultCard";
 import { ApiClientError, verifyScan } from "@/lib/api-client";
 import type { ScanVerifyResponseDto } from "@/lib/schemas";
 import { consumeSharedPayload, type SharedPayload } from "@/lib/share-store";
+import {
+  MAX_SCAN_URLS,
+  extractNormalizedUrls,
+  stripUrlsFromCaption,
+} from "@/lib/utils";
 
 function ShareTargetContent() {
   const searchParams = useSearchParams();
@@ -26,12 +31,18 @@ function ShareTargetContent() {
   const [reportOpen, setReportOpen] = useState(false);
 
   const runSharedVerify = useCallback(async (shared: SharedPayload) => {
-    const combinedText = [shared.title, shared.text, shared.url]
+    const rawJoined = [shared.title, shared.text, shared.url]
       .map((s) => s.trim())
       .filter(Boolean)
       .join("\n");
+    const detectedUrls = extractNormalizedUrls(rawJoined)
+      .slice(0, MAX_SCAN_URLS)
+      .map((u) => u.canonicalUrl);
+    const cleanedText = stripUrlsFromCaption(
+      [shared.title, shared.text].map((s) => s.trim()).filter(Boolean).join("\n")
+    );
 
-    if (!combinedText && shared.images.length === 0) {
+    if (!cleanedText && detectedUrls.length === 0 && shared.images.length === 0) {
       setStatus("EMPTY");
       return;
     }
@@ -40,7 +51,9 @@ function ShareTargetContent() {
     setErrorMessage(null);
     try {
       const data = await verifyScan({
-        text: combinedText || undefined,
+        text: cleanedText || undefined,
+        urls: detectedUrls,
+        explicitUrlSelection: true,
         images: shared.images,
         enableAi,
       });
@@ -111,7 +124,7 @@ function ShareTargetContent() {
             Kiểm tra nội dung chia sẻ nhanh
           </h1>
           <p className="text-[13px] text-[#5e554a]">
-            Tiếp nhận từ Android Web Share Target (Facebook, Zalo, Trình duyệt)
+            Kiểm tra nhanh nội dung được chia sẻ từ Facebook, Zalo hoặc trình duyệt
           </p>
         </div>
         <Link

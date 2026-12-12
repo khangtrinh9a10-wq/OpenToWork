@@ -751,7 +751,7 @@ class PolicyEngineAndMatcherTest {
                 "Tổng hợp tài khoản ủng hộ MTTQ Việt Nam và Quỹ Hy vọng", null, List.of(), false);
         assertThat(multiOrgRoundup.riskStatus()).isEqualTo(RiskStatus.VERIFIED_OFFICIAL);
 
-        // Bidirectional hasQrTextMismatch: 2 typed text STKs + 1 unseeded QR -> HIGH_RISK mismatch
+        // 5) Bidirectional hasQrTextMismatch: 2 typed text STKs + 1 unseeded QR -> HIGH_RISK mismatch
         when(aiWorkerClient.extract(any(), any(), anyList())).thenReturn(new ExtractResponse(
                 List.of(new QrResultDto("qr", true, "970422", "MB", "0000000001", "QRIBFTTA", null)),
                 List.of(
@@ -766,6 +766,177 @@ class PolicyEngineAndMatcherTest {
                 "STK 0000000001 MB, STK 0000000002 MB", null, List.of(), false);
         assertThat(twoTextOneQr.riskStatus()).isEqualTo(RiskStatus.HIGH_RISK);
         assertThat(twoTextOneQr.flags()).contains(FlagCode.QR_TEXT_ACCOUNT_MISMATCH);
+    }
+
+    @Test
+    void detectsMttqMismatchForCampaignOnlyHopeAccountsAndStripsHolderNamesAndHandlesClosedCampaign() {
+        OfficialWhitelist mttqVcb = OfficialWhitelist.builder()
+                .id(1L).organizationId("MTTQ_VN").organizationName("Ủy ban Trung ương MTTQ Việt Nam")
+                .bankBin("970436").bankName("Vietcombank").normalizedStk("0011001932418")
+                .accountHolder("MTTQ").sourceUrl("https://mattran.org.vn")
+                .verifiedAt(OffsetDateTime.now(ZoneOffset.UTC)).isActive(true)
+                .build();
+        OfficialWhitelist hopeVcb = OfficialWhitelist.builder()
+                .id(2L).organizationId("HOPE_VN").organizationName("Quỹ Hy vọng")
+                .bankBin("970436").bankName("Vietcombank").normalizedStk("0011007300602")
+                .accountHolder("QUY HY VONG").sourceUrl("https://quyhyvong.com/ung-ho")
+                .verifiedAt(OffsetDateTime.now(ZoneOffset.UTC)).isActive(true)
+                .build();
+        VerifiedCampaign hopeCampaign = VerifiedCampaign.builder()
+                .id(40L).campaignCode("CAMP_2026_004").title("Quỹ Hy vọng — Ánh sáng học đường")
+                .normalizedContent("quy hy vong anh sang hoc duong")
+                .sourceName("Quỹ Hy vọng").sourceUrl("https://quyhyvong.com/ung-ho")
+                .verifiedAccounts(List.of(
+                        new VerifiedAccountJson("970436", "Vietcombank", "0011007300602", "QUY HY VONG"),
+                        new VerifiedAccountJson("970407", "Techcombank", "19132103682686", "QUY HY VONG"),
+                        new VerifiedAccountJson("970403", "Sacombank", "020058823385", "QUY HY VONG"),
+                        new VerifiedAccountJson("970418", "BIDV", "4278680868", "QUY HY VONG"),
+                        new VerifiedAccountJson("970405", "Agribank", "1500201104186", "QUY HY VONG")))
+                .verifiedAt(OffsetDateTime.now(ZoneOffset.UTC)).status("ACTIVE")
+                .build();
+        VerifiedCampaign unlinkedCampaign = VerifiedCampaign.builder()
+                .id(41L).campaignCode("CAMP_UNLINKED").title("Chiến dịch chưa liên kết tổ chức")
+                .normalizedContent("chien dich thu nghiem khong co whitelist")
+                .sourceName("Khác").sourceUrl("https://example.org/camp")
+                .verifiedAccounts(List.of(new VerifiedAccountJson("970422", "MB", "7777000011", "KHAC")))
+                .verifiedAt(OffsetDateTime.now(ZoneOffset.UTC)).status("ACTIVE")
+                .build();
+        String cubaContent = "hoi chu thap do viet nam phat dong chuong trinh van dong ung ho nhan dan cuba 65 nam";
+        VerifiedCampaign closedCampaign = VerifiedCampaign.builder()
+                .id(42L).campaignCode("CAMP_2026_002").title("65 năm nghĩa tình Việt Nam – Cuba")
+                .normalizedContent(cubaContent)
+                .sourceName("Hội Chữ thập đỏ Việt Nam").sourceUrl("https://redcross.org.vn/cuba")
+                .verifiedAccounts(List.of(new VerifiedAccountJson("970422", "MB", "2022", "HOI CHU THAP DO VIET NAM")))
+                .verifiedAt(OffsetDateTime.now(ZoneOffset.UTC)).status("CLOSED")
+                .build();
+        OfficialWhitelist rcMb = OfficialWhitelist.builder()
+                .id(3L).organizationId("REDCROSS_VN").organizationName("Hội Chữ thập đỏ Việt Nam")
+                .bankBin("970422").bankName("MB").normalizedStk("2022")
+                .accountHolder("HOI CHU THAP DO VIET NAM").sourceUrl("https://redcross.org.vn/cuba")
+                .verifiedAt(OffsetDateTime.now(ZoneOffset.UTC)).isActive(true)
+                .build();
+
+        when(cacheService.getSnapshot()).thenReturn(
+                CampaignCacheService.buildSnapshot(
+                        List.of(mttqVcb, hopeVcb, rcMb),
+                        List.of(hopeCampaign, unlinkedCampaign, closedCampaign)));
+
+        // P0-1: All 4 campaign-only Hope accounts with "Ủng hộ MTTQ Việt Nam" -> SUSPICIOUS
+        MockMultipartFile img = new MockMultipartFile("images", "qr.png", "image/png", new byte[] {1, 2, 3});
+        for (VerifiedAccountJson acc : hopeCampaign.getVerifiedAccounts()) {
+            if ("0011007300602".equals(acc.normalizedStk())) {
+                continue;
+            }
+            when(aiWorkerClient.extract(any(), any(), anyList())).thenReturn(new ExtractResponse(
+                    List.of(new QrResultDto("qr", true, acc.bankBin(), acc.bankName(), acc.normalizedStk(), "QRIBFTTA", null)),
+                    List.of(),
+                    "ung ho mttq viet nam",
+                    List.of("ung ho"),
+                    List.of(),
+                    null,
+                    List.of()));
+            ScanVerifyResponse res = policyEngineService.verify("Ủng hộ MTTQ Việt Nam", null, List.of(img), false);
+            assertThat(res.riskStatus()).isEqualTo(RiskStatus.SUSPICIOUS);
+            assertThat(res.warnings()).anyMatch(w -> w.contains("tổ chức khác"));
+        }
+
+        // P0-1: Campaign account without trusted organization link -> UNVERIFIED when org solicited
+        when(aiWorkerClient.extract(any(), any(), anyList())).thenReturn(new ExtractResponse(
+                List.of(new QrResultDto("qr", true, "970422", "MB", "7777000011", "QRIBFTTA", null)),
+                List.of(),
+                "ung ho mttq viet nam",
+                List.of("ung ho"),
+                List.of(),
+                null,
+                List.of()));
+        ScanVerifyResponse unlinkedRes = policyEngineService.verify("Ủng hộ MTTQ Việt Nam", null, List.of(img), false);
+        assertThat(unlinkedRes.riskStatus()).isEqualTo(RiskStatus.UNVERIFIED);
+
+        // P0-2: "Chuyển tiền cho MTTQ Việt Nam", "Gửi tiền...", "Hỗ trợ..." + Hope VCB -> SUSPICIOUS
+        for (String verbCaption : List.of(
+                "Chuyển tiền cho MTTQ Việt Nam",
+                "Gửi tiền cho MTTQ Việt Nam",
+                "Hỗ trợ MTTQ Việt Nam")) {
+            when(aiWorkerClient.extract(any(), any(), anyList())).thenReturn(new ExtractResponse(
+                    List.of(new QrResultDto("qr", true, "970436", "Vietcombank", "0011007300602", "QRIBFTTA", null)),
+                    List.of(),
+                    MatcherService.normalizeText(verbCaption),
+                    List.of("mttq viet"),
+                    List.of(),
+                    null,
+                    List.of()));
+            ScanVerifyResponse r = policyEngineService.verify(verbCaption, null, List.of(img), false);
+            assertThat(r.riskStatus()).isEqualTo(RiskStatus.SUSPICIOUS);
+        }
+
+        // P0-2: Holder clause "Chủ TK QUY HY VONG" must NOT self-authorize "Ủng hộ MTTQ Việt Nam"
+        when(aiWorkerClient.extract(any(), any(), anyList())).thenReturn(new ExtractResponse(
+                List.of(),
+                List.of(new TextStkDto("970436", "Vietcombank", "0011007300602")),
+                "ung ho mttq viet nam chu tk quy hy vong stk 0011007300602 vcb",
+                List.of("ung ho"),
+                List.of(),
+                null,
+                List.of()));
+        ScanVerifyResponse holderSpoof = policyEngineService.verify(
+                "Ủng hộ MTTQ Việt Nam. Chủ TK QUY HY VONG. STK 0011007300602 VCB", null, List.of(), false);
+        assertThat(holderSpoof.riskStatus()).isEqualTo(RiskStatus.SUSPICIOUS);
+
+        // P0-2: 2 images ("UNG HO MTTQ VIET NAM" + Hope VCB QR) with neutral caption "Xin xem giúp" -> SUSPICIOUS
+        MockMultipartFile img1 = new MockMultipartFile("images", "p1.png", "image/png", new byte[] {1});
+        MockMultipartFile img2 = new MockMultipartFile("images", "p2.png", "image/png", new byte[] {2});
+        when(aiWorkerClient.extract(any(), any(), anyList())).thenReturn(new ExtractResponse(
+                List.of(new QrResultDto("qr", true, "970436", "Vietcombank", "0011007300602", "QRIBFTTA", null)),
+                List.of(),
+                List.of(),
+                List.of(),
+                "xin xem giup ung ho mttq viet nam",
+                List.of("xin xem"),
+                List.of(),
+                "UNG HO MTTQ VIET NAM",
+                List.of(),
+                List.of(
+                        new AiWorkerClient.OcrPageExtractDto(0, "UNG HO MTTQ VIET NAM", false, List.of(), List.of()),
+                        new AiWorkerClient.OcrPageExtractDto(1, "", false, List.of(),
+                                List.of(new QrResultDto("qr", true, "970436", "Vietcombank", "0011007300602", "QRIBFTTA", null))))));
+        ScanVerifyResponse twoImgNeutral = policyEngineService.verify("Xin xem giúp", null, List.of(img1, img2), false);
+        assertThat(twoImgNeutral.riskStatus()).isEqualTo(RiskStatus.SUSPICIOUS);
+        assertThat(twoImgNeutral.extractedAccounts().getFirst().fileIndex()).isEqualTo(1);
+
+        // P0-4: CLOSED campaign triggers CAMPAIGN_CLOSED flag + diffMatch.campaignStatus="CLOSED" + warning
+        when(aiWorkerClient.extract(any(), any(), anyList())).thenReturn(new ExtractResponse(
+                List.of(),
+                List.of(new TextStkDto("970422", "MB", "2022")),
+                cubaContent + " stk 2022 mb",
+                MatcherService.extractWord2Grams(cubaContent),
+                List.of(),
+                null,
+                List.of()));
+        ScanVerifyResponse closedRes = policyEngineService.verify(cubaContent + " STK 2022 MB", null, List.of(), false);
+        assertThat(closedRes.riskStatus()).isEqualTo(RiskStatus.VERIFIED_OFFICIAL);
+        assertThat(closedRes.flags()).contains(FlagCode.CAMPAIGN_CLOSED);
+        assertThat(closedRes.diffMatch()).isNotNull();
+        assertThat(closedRes.diffMatch().campaignStatus()).isEqualTo("CLOSED");
+        assertThat(closedRes.warnings()).anyMatch(w -> w.contains("Chiến dịch đã kết thúc"));
+
+        // P1-9: OFF / NO_KEY / NO_TEXT map to DISABLED with retryable=false, advisory checks don't escalate risk
+        when(aiWorkerClient.extract(any(), any(), anyList())).thenReturn(new ExtractResponse(
+                List.of(),
+                List.of(new TextStkDto("970422", "MB", "4444555566")),
+                "xin giup do hoan canh kho khan o mien nui",
+                List.of("xin giup"),
+                List.of(),
+                null,
+                List.of()));
+        when(aiWorkerClient.analyzeAi(any(), anyBoolean(), anyList()))
+                .thenReturn(new AnalyzeAiResponse("NO_KEY", null, false, null,
+                        new AiWorkerClient.WorkerAiDetails("NO_KEY", List.of("ORGANIZER", "DATES"), List.of())));
+        ScanVerifyResponse noKeyRes = policyEngineService.verify("Xin giúp đỡ 4444555566 MB", null, List.of(), true);
+        assertThat(noKeyRes.riskStatus()).isEqualTo(RiskStatus.UNVERIFIED);
+        assertThat(noKeyRes.aiAnalysis().aiStatus()).isEqualTo(AiStatus.DISABLED);
+        assertThat(noKeyRes.aiAnalysis().aiReason()).isEqualTo("NOT_CONFIGURED");
+        assertThat(noKeyRes.aiAnalysis().retryable()).isFalse();
+        assertThat(noKeyRes.aiAnalysis().advisoryChecks()).containsExactly("ORGANIZER", "DATES");
     }
 
     @Test
@@ -822,5 +993,38 @@ class PolicyEngineAndMatcherTest {
                         && "QUY HY VONG".equals(a.accountHolder()))
                 .anyMatch(a -> "OCR".equals(a.source()) && "0000000002".equals(a.normalizedStk())
                         && a.accountHolder() == null);
+    }
+
+    @Test
+    void doesNotFlagSubnationalAwardMentionAsNationalOrgImpersonation() {
+        when(cacheService.getSnapshot()).thenReturn(
+                CampaignCacheService.buildSnapshot(List.of(), List.of()));
+
+        String grassrootsText = "Quyên góp học bổng cho học sinh vùng sâu. STK MB 0000000099. "
+                + "Quyên góp từ 500k nhận giấy khen kèm quyết định khen thưởng của Ủy ban Mặt trận Tổ quốc xã Hòa Bình.";
+        when(aiWorkerClient.extract(any(), any(), anyList())).thenReturn(new ExtractResponse(
+                List.of(),
+                List.of(new TextStkDto("970422", "MB", "0000000099")),
+                MatcherService.normalizeText(grassrootsText),
+                MatcherService.extractWord2Grams(grassrootsText),
+                List.of(),
+                null,
+                List.of()));
+        ScanVerifyResponse grassrootsRes = policyEngineService.verify(grassrootsText, null, List.of(), false);
+        assertThat(grassrootsRes.riskStatus()).isEqualTo(RiskStatus.UNVERIFIED);
+        assertThat(grassrootsRes.flags()).doesNotContain(FlagCode.ORG_IMPERSONATION);
+
+        String nationalText = "Ủng hộ Ủy ban Mặt trận Tổ quốc Việt Nam. STK MB 0000000099.";
+        when(aiWorkerClient.extract(any(), any(), anyList())).thenReturn(new ExtractResponse(
+                List.of(),
+                List.of(new TextStkDto("970422", "MB", "0000000099")),
+                MatcherService.normalizeText(nationalText),
+                MatcherService.extractWord2Grams(nationalText),
+                List.of(),
+                null,
+                List.of()));
+        ScanVerifyResponse nationalRes = policyEngineService.verify(nationalText, null, List.of(), false);
+        assertThat(nationalRes.riskStatus()).isEqualTo(RiskStatus.HIGH_RISK);
+        assertThat(nationalRes.flags()).contains(FlagCode.ORG_IMPERSONATION);
     }
 }

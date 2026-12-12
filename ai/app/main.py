@@ -18,11 +18,11 @@ from .engine import (
     BANKS,
     CAMPAIGNS,
     analyze,
-    decode_image,
+    decode_image_observations,
     extract,
     in_test_harness,
     open_image,
-    parse_qr,
+    parse_qr_observation,
     words,
 )
 from .ocr import recognize_with_fallback
@@ -43,10 +43,13 @@ async def _lifespan(_app: FastAPI):
 
 app = FastAPI(title="DonateGuard AI", version="0.7", lifespan=_lifespan)
 MAX_IMAGE = 5 * 1024 * 1024
+MAX_QR_RAW_PAYLOADS = 10
+MAX_QR_RAW_LEN = 4096
 _IMAGE_POOL = ThreadPoolExecutor(max_workers=3, thread_name_prefix="dg-img")
 Text = Annotated[str, Form(max_length=12000)]
 Images = Annotated[list[UploadFile] | None, File()]
 Payload = Annotated[str, Form(max_length=4096)]
+Payloads = Annotated[list[str] | None, Form()]
 
 
 @app.get("/health")
@@ -77,13 +80,18 @@ def account(pair):
 
 
 def _process_single_image(idx: int, blob: bytes, need_ocr: bool):
+    file_index = idx - 1
     with open_image(blob) as im:
-        accounts, issues = decode_image(im)
+        accounts, issues, qr_obs = decode_image_observations(
+            im,
+            source_id=f"img:{file_index}",
+            file_index=file_index,
+        )
         hashes = image_hash.compute_hashes_from_image(im)
         hash_item = None
         if hashes:
             hash_item = {
-                "file_index": idx - 1,
+                "file_index": file_index,
                 "phash_hex": hashes["phash"],
                 "dhash_hex": hashes["dhash"],
                 "phash": hashes["phash"],
@@ -96,26 +104,50 @@ def _process_single_image(idx: int, blob: bytes, need_ocr: bool):
                 blob,
                 image=im,
                 require_account=True,
-                qr_count=len(accounts),
+                qr_count=len(accounts) if accounts else len(qr_obs),
             )
             if ocr_res:
                 ocr_accs = extract(ocr_res)
-    return idx, accounts, issues, hash_item, ocr_res, ocr_accs
+    return idx, accounts, issues, qr_obs, hash_item, ocr_res, ocr_accs
+
+
+def _normalize_raw_qr_list(raw) -> list[str]:
+    if raw is None:
+        return []
+    if isinstance(raw, str):
+        stripped = raw.strip()
+        items = [stripped] if stripped else []
+    else:
+        items = [item.strip() for item in raw if isinstance(item, str) and item.strip()]
+    if len(items) > MAX_QR_RAW_PAYLOADS:
+        raise HTTPException(413, f"Chỉ nhận tối đa {MAX_QR_RAW_PAYLOADS} chuỗi QR mỗi lượt.")
+    for item in items:
+        if len(item) > MAX_QR_RAW_LEN:
+            raise HTTPException(422, "Chuỗi QR vượt quá 4.096 ký tự.")
+    return items
 
 
 def read_inputs(text, images, raw, need_ocr):
     if len(images) > 3:
         raise HTTPException(413, "Chỉ nhận tối đa 3 ảnh.")
-    if not (text.strip() or images or raw.strip()):
+    raw_items = _normalize_raw_qr_list(raw)
+    if not (text.strip() or images or raw_items):
         raise HTTPException(400, "Cần văn bản, ảnh hoặc dữ liệu QR.")
-    pairs, warnings, ocr_lines, img_hashes = [], [], [], []
+    pairs, warnings, ocr_lines, img_hashes, qr_observations = [], [], [], [], []
     typed_accounts = extract(text) if text.strip() else []
     ocr_accounts: list[tuple[str, str]] = []
-    if raw.strip():
-        pair, warning = parse_qr(raw.strip().encode("utf-8"))
+    for r_idx, raw_item in enumerate(raw_items):
+        obs, pair, warning = parse_qr_observation(
+            raw_item.encode("utf-8"),
+            source_id=f"raw:{r_idx}",
+            channel="CAMERA_RAW",
+            file_index=None,
+            qr_index=r_idx,
+        )
+        qr_observations.append(obs)
         if warning:
             warnings.append(warning)
-        if pair:
+        if pair and pair not in pairs:
             pairs.append(pair)
     blobs: list[bytes] = []
     for upload in images:
@@ -140,9 +172,24 @@ def read_inputs(text, images, raw, need_ocr):
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
 
-    for i, accounts, issues, hash_item, ocr_res, img_ocr_accs in processed:
+    ocr_pages: list[dict[str, object]] = []
+    for i, accounts, issues, img_qr_obs, hash_item, ocr_res, img_ocr_accs in processed:
         if hash_item is not None:
             img_hashes.append(hash_item)
+        qr_observations.extend(img_qr_obs)
+        ocr_pages.append(
+            {
+                "file_index": i - 1,
+                "text": ocr_res or "",
+                "ocr_unavailable": bool(need_ocr and ocr_res is None),
+                "ocr_stks": [account(acc) for acc in img_ocr_accs],
+                "qr_results": [
+                    dict(account(pair), crc_valid=True, service_code="QRIBFTTA")
+                    for pair in accounts
+                ],
+                "qr_observations": img_qr_obs,
+            }
+        )
         if need_ocr:
             if ocr_res is None:
                 warnings.append(f"Ảnh {i}: OCR chưa sẵn sàng.")
@@ -167,6 +214,8 @@ def read_inputs(text, images, raw, need_ocr):
         typed_accounts,
         ocr_accounts,
         text_accounts,
+        ocr_pages,
+        qr_observations,
     )
 
 
@@ -175,13 +224,25 @@ def extract_features(
     response: Response,
     text: Text = "",
     images: Images = None,
-    qr_raw_payload: Payload = "",
-    need_ocr: bool = Form(False),
+    qr_raw_payload: Payloads = None,
+    qr_raw_payloads: Payloads = None,
+    need_ocr: Annotated[bool | None, Form()] = None,
 ):
     response.headers["Cache-Control"] = "no-store"
-    content, ocr_text, pairs, warnings, img_hashes, typed_accounts, ocr_accounts, text_accounts = read_inputs(
-        text, images or [], qr_raw_payload, need_ocr or not text.strip()
-    )
+    combined_raw = [*(qr_raw_payload or []), *(qr_raw_payloads or [])]
+    effective_need_ocr = (not text.strip()) if need_ocr is None else bool(need_ocr)
+    (
+        content,
+        ocr_text,
+        pairs,
+        warnings,
+        img_hashes,
+        typed_accounts,
+        ocr_accounts,
+        text_accounts,
+        ocr_pages,
+        qr_observations,
+    ) = read_inputs(text, images or [], combined_raw, effective_need_ocr)
     normalized = words(content).strip()
     tokens = normalized.split()
     return {
@@ -192,7 +253,9 @@ def extract_features(
             dict(account(pair), crc_valid=True, service_code="QRIBFTTA")
             for pair in pairs
         ],
+        "qr_observations": qr_observations,
         "ocr_extracted_text": ocr_text or None,
+        "ocr_pages": ocr_pages,
         "normalized_text": normalized,
         "word_2grams": [" ".join(pair) for pair in itertools.pairwise(tokens)],
         "image_hashes": img_hashes,
@@ -202,11 +265,14 @@ def extract_features(
 
 def advise(text, enabled, extra_queries=None):
     ai = assist("UNVERIFIED", text, "", enabled)
-    docs, failed = (
-        discover(text, ai, extra_queries=extra_queries)
-        if extra_queries
-        else discover(text, ai)
-    )
+    if not enabled or ai.get("status") != "OK":
+        docs, failed = [], False
+    else:
+        docs, failed = (
+            discover(text, ai, extra_queries=extra_queries)
+            if extra_queries
+            else discover(text, ai)
+        )
     ai.pop("search_phrase", None)
     try:
         _, saved = article_store.sync(docs) if docs else ([], [])
@@ -298,7 +364,7 @@ def analyze_ai(
     use_ai: bool = Form(False),
 ):
     response.headers["Cache-Control"] = "no-store"
-    text, ocr_text, _, warnings, _, _, _, _ = read_inputs(
+    text, ocr_text, _, warnings, _, _, _, _, _, _ = read_inputs(
         redacted_text, images or [], "", need_ocr
     )
     advice_res, _ = advise(text, use_ai)
@@ -314,13 +380,13 @@ def check(
     response: Response,
     text: Text = "",
     image: Annotated[UploadFile | None, File()] = None,
-    qr_raw_payload: Payload = "",
+    qr_raw_payload: Payloads = None,
     use_ai: bool = Form(False),
 ):
     """Single-call integration check against Supabase + bundled reference snapshot."""
     response.headers["Cache-Control"] = "no-store"
     started = perf_counter()
-    content, ocr_text, pairs, warnings, img_hashes, typed_accounts, ocr_accounts, _ = (
+    content, ocr_text, pairs, warnings, img_hashes, typed_accounts, ocr_accounts, _, _, qr_observations = (
         read_inputs(text, [image] if image else [], qr_raw_payload, bool(image))
     )
     db_snapshot = db_store.load_snapshot()
@@ -398,6 +464,12 @@ def check(
             result["warnings"].append(
                 "Cùng số tài khoản nhưng khác mã ngân hàng (BIN) với danh sách chính thức. Tạm dừng chuyển tiền để xác minh."
             )
+
+    result["qr_observations"] = qr_observations
+    if result["status"] == "MATCH" and any(
+        obs.get("status_code") != "PARSED_BANK_ACCOUNT" for obs in qr_observations
+    ):
+        result["status"] = "REVIEW"
 
     result["qr_status"] = (
         "NOT_READ"

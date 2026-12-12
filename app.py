@@ -128,6 +128,8 @@ _AI_ENV_KEYS = frozenset(
         "DG_OCR_CONCURRENCY",
         "DG_OCR_BATCH_SIZE",
         "DG_OCR_ARENA_STRATEGY",
+        "DG_OCR_DET_MEM_MB",
+        "DG_OCR_REC_MEM_MB",
         "DG_STRICT_OCR_STARTUP",
         "DG_DISABLE_EMBEDDINGS",
         "DG_OFFLINE",
