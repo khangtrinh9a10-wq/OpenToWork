@@ -2,7 +2,7 @@
 
 ## Gửi hồ sơ
 
-Tại trang kiểm tra hoặc Kho chính thống, chọn **Đề nghị thêm tài khoản**. Chọn cá nhân hoặc tổ chức, nhập tổ chức công bố, chủ tài khoản, ngân hàng, số tài khoản VND và đường dẫn HTTPS đến bài công bố cụ thể. Không nhập tham số theo dõi hoặc đoạn sau dấu #. Một tài khoản cho mỗi lần gửi. Chỉ gửi nếu được quyền công khai. Không gửi thông tin cá nhân khác, tài khoản có thời hạn, ảnh, OTP, sao kê hay giấy tờ.
+Tại trang kiểm tra hoặc Kho chính thống, chọn **Đề nghị thêm tài khoản**. Chọn cá nhân hoặc tổ chức, nhập tổ chức công bố, chủ tài khoản, ngân hàng, số tài khoản VND và đường dẫn công bố cụ thể (hỗ trợ trang chủ, Facebook, báo chí; tự chuẩn hóa sang HTTPS). Một tài khoản cho mỗi lần gửi. Chỉ gửi nếu được quyền công khai. Không gửi thông tin cá nhân khác, tài khoản có thời hạn, ảnh, OTP, sao kê hay giấy tờ.
 
 Với cá nhân, bài của tổ chức bảo trợ phải nêu rõ tên người nhận, ngân hàng, tài khoản và quyền nhận tiền thay tổ chức. Nếu được duyệt, chính tên cá nhân và số tài khoản sẽ hiển thị công khai dưới tổ chức đó. Chưa có trang tự tra cứu trạng thái hồ sơ. Yêu cầu giống hệt đang chờ được gộp.
 
@@ -10,7 +10,7 @@ Với cá nhân, bài của tổ chức bảo trợ phải nêu rõ tên ngườ
 
 Dùng tài khoản quản trị PostgreSQL chạy `backend/database/account_requests.sql` sau `schema.sql`. Với Supabase đã cập nhật, người dùng web không chạy SQL. Bảng riêng `dg_review.requests` bật RLS và không cấp quyền công khai. Bản demo dùng quyền chủ DB trên máy của nhóm. Chỉ giao thông tin kết nối và quyền truy cập máy cho người được phép duyệt. Không chia sẻ tệp .env.
 
-Website dùng GET /api/v1/account-requests/banks để tải ngân hàng và POST /api/v1/account-requests để gửi JSON. Trường bắt buộc gồm applicant_type (PERSONAL hoặc ORGANIZATION), organization_name, account_holder, bank_bin, account_number, source_url và publication_consent=true. Kết quả HTTP 202 luôn là PENDING với hồ sơ hợp lệ kể cả gửi lặp. Không có API web để xem hồ sơ riêng hay duyệt. Nếu tự đặt reverse proxy, cho phép đúng hai tuyến mới, giới hạn POST JSON 16 KiB và 3 lượt mỗi phút mỗi IP như máy demo.
+Website dùng GET /api/v1/account-requests/banks để tải ngân hàng và POST /api/v1/account-requests để gửi JSON. Trường bắt buộc gồm applicant_type (PERSONAL hoặc ORGANIZATION), organization_name, account_holder, bank_bin, account_number, source_url và publication_consent=true. Kết quả HTTP 202 luôn là PENDING với hồ sơ hợp lệ kể cả gửi lặp. Không có API web để xem hồ sơ riêng hay duyệt. Nếu tự đặt reverse proxy, cho phép đúng hai tuyến mới, giới hạn POST JSON 16 KiB và 20 lượt mỗi phút mỗi IP như máy demo.
 
 ## Dành cho người duyệt
 

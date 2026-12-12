@@ -56,6 +56,16 @@ function RequestDialog({ close }: { close: () => void }) {
     if (saving || !banks.length) return;
     const data = new FormData(e.currentTarget);
     const field = (key: string) => String(data.get(key) ?? "").trim();
+    const rawUrl = field("source_url");
+    const normalizedUrl = !rawUrl
+      ? ""
+      : /^http:\/\//i.test(rawUrl)
+        ? `https://${rawUrl.slice(7)}`
+        : /^https:\/\//i.test(rawUrl)
+          ? `https://${rawUrl.slice(8)}`
+          : /^[a-z][a-z0-9+.-]*:/i.test(rawUrl)
+            ? rawUrl
+            : `https://${rawUrl}`;
     setError("");
     setSaving(true);
     try {
@@ -64,8 +74,8 @@ function RequestDialog({ close }: { close: () => void }) {
         organization_name: field("organization_name"),
         account_holder: field("account_holder"),
         bank_bin: field("bank_bin"),
-        account_number: field("account_number").replace(/ /g, ""),
-        source_url: field("source_url"),
+        account_number: field("account_number").replace(/[\s.\-_]+/g, ""),
+        source_url: normalizedUrl,
         publication_consent: data.has("consent"),
       });
       setSent(true);
@@ -120,14 +130,14 @@ function RequestDialog({ close }: { close: () => void }) {
                 </select>
               </label>
               <label className="min-w-0">Số tài khoản
-                <input className={control} name="account_number" required inputMode="numeric" maxLength={25} pattern="[0-9 ]{4,25}" placeholder="Giữ nguyên số 0 đầu" />
+                <input className={control} name="account_number" required inputMode="numeric" maxLength={28} pattern="[0-9 .\-_]{4,28}" title="Nhập 4 đến 19 chữ số (có thể dùng khoảng trắng, dấu gạch ngang hoặc dấu chấm)" placeholder="Giữ nguyên số 0 đầu" />
               </label>
             </div>
             {failed && <div role="alert" className="text-red-800">Không tải được ngân hàng. <button type="button" className="underline" onClick={() => setRetry(n=>n+1)}>Thử lại</button></div>}
             <label className="block">Link công bố của tổ chức
-              <input type="url" name="source_url" className={control} placeholder="https://…/ung-ho" required maxLength={1000}/>
+              <input type="text" inputMode="url" name="source_url" className={control} placeholder="https://… hoặc facebook.com/…" required maxLength={1000}/>
             </label>
-            <p className="text-xs font-normal leading-relaxed text-[#5e554a]">Dùng trang HTTPS ghi rõ chủ tài khoản, ngân hàng và số tài khoản. Bỏ phần sau dấu ? hoặc #. Không gửi OTP, CCCD hay sao kê.</p>
+            <p className="text-xs font-normal leading-relaxed text-[#5e554a]">Dán đường dẫn trang web hoặc bài viết công bố tài khoản (hỗ trợ trang chủ, Facebook, báo chí…). Không gửi OTP, CCCD hay sao kê.</p>
             <label key={"consent-"+kind} className="flex items-start gap-2.5 rounded-lg bg-[#f3efe7] p-3 font-normal leading-relaxed">
               <input type="checkbox" required name="consent" className="mt-1 h-4 w-4 shrink-0 accent-blue-700"/>
               <span>Tôi có quyền gửi thông tin này và đồng ý công khai tên tổ chức, chủ tài khoản, ngân hàng, số tài khoản và link nguồn sau khi được duyệt.</span>

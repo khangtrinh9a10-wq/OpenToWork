@@ -39,6 +39,15 @@ def pending(db):
     ).fetchall()
 
 
+def _normalize_host(value: str) -> str:
+    text = value.strip()
+    if not text:
+        return ""
+    parsed = urlsplit(text if "://" in text else f"https://{text}")
+    host = (parsed.hostname or "").lower()
+    return host.removeprefix("www.")
+
+
 def decide(
     db,
     ticket,
@@ -69,6 +78,9 @@ def decide(
         )
     whitelist_id = None
     if approve:
+        org_id = org_id.strip().upper()
+        bin_code = bin_code.strip()
+        number = re.sub(r"[\s.\-_]+", "", number)
         if not verified or (row["applicant_type"] == "PERSONAL" and not sponsorship):
             raise ValueError(
                 "Phải xác nhận quyền nhận tiền và công bố bảo trợ nếu là cá nhân."
@@ -78,14 +90,13 @@ def decide(
         if (bin_code, number) != (row["bank_bin"], row["normalized_stk"]):
             raise ValueError("Ngân hàng hoặc STK đối chiếu không trùng hồ sơ.")
         source = urlsplit(row["source_url"])
+        source_host = _normalize_host(source.hostname or "")
         if (
-            not domain
-            or domain.lower() != source.hostname
+            not source_host
+            or _normalize_host(domain) != source_host
             or source.scheme != "https"
             or source.username is not None
             or source.port is not None
-            or source.query
-            or source.fragment
         ):
             raise ValueError(
                 "Tên miền tự kiểm tra phải khớp chính xác nguồn HTTPS của hồ sơ."
@@ -237,6 +248,9 @@ def main():
         if r:
             if r["applicant_type"] == "PERSONAL":
                 sponsor.state(["!disabled"])
+            inputs[3].set(urlsplit(r["source_url"]).hostname or "")
+            inputs[4].set(r["bank_bin"])
+            inputs[5].set(r["normalized_stk"])
             text = (
                 f"Tổ chức công bố   {r['organization_name']}\nChủ tài khoản   {r['account_holder']}\n"
                 f"{r['bank_name']}   ·   BIN {r['bank_bin']}   ·   STK {r['normalized_stk']}\n"

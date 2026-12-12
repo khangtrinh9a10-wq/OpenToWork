@@ -3,13 +3,16 @@ package com.donateguard.accountrequest;
 import com.donateguard.common.exception.AppException;
 import java.net.URI;
 import java.util.List;
+import java.util.Locale;
 import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
 import org.springframework.dao.DataAccessException;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.web.bind.annotation.*;
 
+@Slf4j
 @RestController
 @RequestMapping("/api/v1/account-requests")
 @RequiredArgsConstructor
@@ -27,6 +30,7 @@ public class AccountRequestController {
             return db.query("SELECT bin,name FROM dg_review.banks ORDER BY name",
                     (rs,i) -> new Bank(rs.getString(1),rs.getString(2)));
         } catch (DataAccessException e) {
+            log.warn("Account request DB error: {}", e.getClass().getSimpleName());
             throw unavailable();
         }
     }
@@ -48,6 +52,7 @@ public class AccountRequestController {
                     """, s.applicantType(), s.organizationName(), s.accountHolder(),
                     s.bankBin(), s.accountNumber(), s.sourceUrl());
         } catch (DataAccessException e) {
+            log.warn("Account request DB error: {}", e.getClass().getSimpleName());
             throw unavailable();
         }
         // Same response for retries. No private ticket or account lookup is exposed.
@@ -63,33 +68,49 @@ public class AccountRequestController {
         String holder = label(s.accountHolder(),150,"Vui lòng nhập đúng tên chủ tài khoản.");
         if (s.bankBin()==null || !s.bankBin().matches("[0-9]{6}"))
             throw invalid("Hãy chọn ngân hàng.");
-        String number = s.accountNumber()==null ? "" : s.accountNumber().replace(" ","");
+        String number = s.accountNumber()==null ? "" : s.accountNumber().replaceAll("[\\s.\\-_]+","");
         if (!number.matches("[0-9]{4,19}") || number.matches("0+"))
             throw invalid("Số tài khoản cần từ 4 đến 19 chữ số, giữ nguyên số 0 ở đầu.");
-        String url = s.sourceUrl()==null ? "" : s.sourceUrl().strip();
-        if (!publicSource(url)) throw invalid("Cần đường dẫn HTTPS công khai đến trang của tổ chức, không có thông tin đăng nhập hoặc mã theo dõi.");
+        String url = normalizePublicSource(s.sourceUrl());
+        if (url == null) throw invalid("Cần đường dẫn trang web công khai hợp lệ (ví dụ https://... hoặc facebook.com/...).");
         return new Submission(s.applicantType(),org,holder,s.bankBin(),number,url,true);
     }
 
-    private static boolean publicSource(String url) {
+    private static String normalizePublicSource(String raw) {
         // Store evidence as plain text only. No network request is made here.
-        if (url.length()>1000 || !url.startsWith("https://") || url.matches(".*[\\p{Cc}\\p{Cf}].*")) return false;
+        if (raw == null) return null;
+        String url = raw.strip();
+        if (url.isEmpty() || url.length() > 1000 || url.matches("(?s).*[\\p{Cc}\\p{Cf}\\s].*")) return null;
+        String lower = url.toLowerCase(Locale.ROOT);
+        if (lower.startsWith("http://")) {
+            url = "https://" + url.substring(7);
+        } else if (lower.startsWith("https://")) {
+            url = "https://" + url.substring(8);
+        } else {
+            int slash = url.indexOf('/');
+            String head = slash >= 0 ? url.substring(0, slash) : url;
+            if (url.contains("://") || head.contains(":")) return null;
+            url = "https://" + url;
+        }
+        if (url.length() > 1000) return null;
         try {
             URI u = URI.create(url);
             String h = u.getHost();
-            return h!=null && h.matches("(?i)[a-z0-9.-]+\\.[a-z]{2,63}")
-                    && !h.matches("(?i).*\\.(local|internal|localhost|invalid|test|example|onion)")
-                    && u.getRawUserInfo()==null && u.getPort()==-1 && u.getRawQuery()==null
-                    && u.getRawFragment()==null && u.getRawPath().length()>1;
+            if (h == null || !h.matches("(?i)[a-z0-9.-]+\\.[a-z]{2,63}")
+                    || h.matches("(?i).*\\.(local|internal|localhost|invalid|test|onion)")
+                    || u.getRawUserInfo() != null || u.getPort() != -1) {
+                return null;
+            }
+            return url;
         } catch (IllegalArgumentException e) {
-            return false;
+            return null;
         }
     }
 
     private static String label(String value,int max,String message) {
         String text = value==null ? "" : value.strip();
         if (text.length()<2 || text.length()>max || text.matches("(?s).*[\\p{Cc}\\p{Cf}<>].*")
-                || text.codePoints().noneMatch(Character::isLetter)) throw invalid(message);
+                || text.codePoints().noneMatch(Character::isLetterOrDigit)) throw invalid(message);
         return text;
     }
 
