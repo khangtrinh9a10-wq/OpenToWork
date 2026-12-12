@@ -10,18 +10,20 @@ Trước khi chạy dự án, máy cần cài đủ 4 công cụ sau:
 
 | Công cụ | Phiên bản yêu cầu | Lệnh kiểm tra | Cài nhanh trên Windows (PowerShell) |
 |---|---|---|---|
-| **Python** | `3.10` – `3.12` | `python --version` | `winget install Python.Python.3.12` |
-| **JDK** | `25` trở lên | `java -version` | `winget install EclipseAdoptium.Temurin.25.JDK` |
-| **Node.js & npm** | Node `>= 20` | `node -v` và `npm -v` | `winget install OpenJS.NodeJS.LTS` |
+| **Python** | `3.12` (đã kiểm chứng trên `3.12.10`; cần `pip` & `venv`) | `python --version` | `winget install Python.Python.3.12` |
+| **JDK** | `25` trở lên *(hoặc để `app.py` tự tải portable Temurin 25 vào cache)* | `java -version` | `winget install EclipseAdoptium.Temurin.25.JDK` |
+| **Node.js & npm** | Node `>= 20` *(hoặc để `app.py` tự tải portable Node 22 LTS vào cache)* | `node -v` và `npm -v` | `winget install OpenJS.NodeJS.LTS` |
 | **Git** | Bất kỳ | `git --version` | `winget install Git.Git` |
 
-> **macOS / Linux:** có thể cài qua Homebrew (`brew install python@3.12 openjdk@25 node git`) hoặc package manager của hệ điều hành. Đảm bảo `JAVA_HOME` (nếu đặt) trỏ đúng tới JDK 25+.
+> **Phạm vi kiểm chứng nền tảng:**
+> - **Windows 11 x64 (`Python 3.12.10`)**: Đã kiểm thử thực tế cả chế độ **GPU NVIDIA (`CUDAExecutionProvider`)** và **CPU (`DG_DEVICE=cpu`, bản clone sạch)**. Lưu ý `tesserocr==2.13.0` trong `requirements.txt` chỉ được ghim cho Windows Python `3.12`.
+> - **Linux x86_64 / macOS (CPU)**: Launcher đã hỗ trợ đường dẫn `.venv/bin/python`, `chmod +x mvnw` và `npm ci`, nhưng chưa kiểm thử thực tế trên máy vật lý; trên nền tảng ngoài Windows Python `3.12`, OCR dùng Tier-2 `RapidOCR`.
 
 ---
 
 ## 2. Chạy nhanh toàn bộ dự án bằng 1 lệnh (`app.py`)
 
-Từ thư mục gốc `OpenToWork/`, tệp [app.py](app.py) sẽ tự nạp `.env` (nếu có), tự nhận `.venv` ở thư mục gốc hoặc `ai/.venv` (nếu chưa có sẽ tự tạo `OpenToWork/.venv` và cài từ `requirements.txt`), tự cài `frontend/node_modules` nếu thiếu, tự tìm JDK 25 và khởi chạy đồng thời cả 3 dịch vụ:
+Từ thư mục gốc `OpenToWork/`, tệp [app.py](app.py) **chỉ sử dụng một môi trường Python duy nhất tại `OpenToWork/.venv`** (tự tạo `.venv` ở gốc và cài từ `requirements.txt` nếu chưa có; bỏ qua `ai/.venv` cũ hoặc venv ngoài repo), tự chọn ONNX Runtime **CUDA** (khi có NVIDIA tương thích và `DG_DEVICE=auto`) hoặc **CPU**, tự cài `frontend/node_modules` bằng `npm ci` nếu thiếu, tự tìm/bootstrap JDK 25 & Node và khởi chạy đồng thời cả 3 dịch vụ:
 
 - **Frontend Next.js**: `http://localhost:3000`
 - **Backend Java Spring Boot**: `http://127.0.0.1:8080`
@@ -57,16 +59,17 @@ python3 app.py
 ```
 
 > **Lưu ý ở lần chạy đầu tiên:**
-> - Máy cần có kết nối Internet để `app.py` cài các gói trong [requirements.txt](requirements.txt), chạy `npm install` trong `frontend/` và tải mô hình `intfloat/multilingual-e5-small` về cache cục bộ. Từ lần chạy thứ 2 trở đi sẽ mở rất nhanh.
-> - Nếu máy đã có sẵn `ai/.venv`, có thể chạy trực tiếp bằng `.\ai\.venv\Scripts\python.exe app.py` hoặc chỉ cần `python app.py` (launcher tự ưu tiên `.venv` ở gốc rồi đến `ai/.venv`).
+> - Máy cần có kết nối Internet để `app.py` cài [requirements.txt](requirements.txt) vào `OpenToWork/.venv`, chạy `npm ci` trong `frontend/` và tải mô hình `intfloat/multilingual-e5-small` về cache cục bộ. Từ lần chạy thứ 2 trở đi bỏ qua bước cài đặt và mở ngay.
+> - Nếu muốn tự tạo và cài thủ công trước khi chạy: `python -m venv .venv` rồi `.\.venv\Scripts\python.exe -m pip install -r requirements.txt` trên Windows (hoặc `python3 -m venv .venv` rồi `./.venv/bin/python -m pip install -r requirements.txt` trên macOS/Linux; không cài vào Python hệ thống).
 > - Nhấn **`Ctrl+C`** trong terminal để tắt sạch cả 3 dịch vụ.
 
 ### Các tùy chọn dòng lệnh của `app.py`
 
 ```powershell
+python app.py --doctor        # Kiểm tra .venv, thiết bị GPU/CPU, ORT providers, JDK/Node (không in secret)
 python app.py --only ai       # Chỉ chạy AI Worker (:8000)
 python app.py --no-frontend   # Chỉ chạy AI (:8000) + Backend (:8080)
-python app.py --smoke         # Bật cả 3 dịch vụ, kiểm tra E2E rồi tự tắt sạch tiến trình
+python app.py --smoke         # Bật cả 3 dịch vụ, kiểm tra E2E rồi tự tắt sạch tiến trình (chỉ dùng với DB test)
 ```
 
 ---
@@ -90,6 +93,11 @@ Tệp mẫu được đặt tại [.env.example](.env.example). Sao chép thành
 | `VITE_API_URL` | Mặc định sẵn | `http://localhost:8080` |
 | `CORS_ALLOWED_ORIGINS` | Mặc định sẵn | `http://localhost:3000,http://127.0.0.1:3000` |
 | `IP_HASH_SALT` | Tùy chọn | Chuỗi bất kỳ để băm ẩn danh IP (`donateguard-local-dev-salt` cho dev). |
+| `DG_DEVICE` | Tùy chọn | Mặc định `auto` (tự bật CUDA cho RapidOCR nếu có GPU NVIDIA tương thích; dùng `cpu` để ép chạy CPU hoàn toàn). |
+| `DG_OCR_DEVICE` | Tùy chọn | Mặc định `auto` (ghi đè riêng thiết bị cho RapidOCR: `auto`, `cpu` hoặc `cuda`). |
+| `DG_EMBEDDING_DEVICE` | Tùy chọn | Mặc định `cpu` (giữ `multilingual-e5-small` trên CPU để tiết kiệm VRAM cho OCR). |
+| `DG_OCR_CONCURRENCY` | Tùy chọn | Số tác vụ RapidOCR GPU chạy đồng thời (mặc định `1` trên CUDA / `2` trên CPU). |
+| `DG_OCR_BATCH_SIZE` | Tùy chọn | Kích thước batch recognition của RapidOCR (mặc định `4` để tối ưu VRAM 6 GB). |
 
 ---
 
@@ -161,6 +169,7 @@ npm run typecheck
 - **Lần đầu chạy chờ tải lâu**: `app.py` đang tạo `.venv`, cài [requirements.txt](requirements.txt), cài `frontend/node_modules` và tải trọng số `intfloat/multilingual-e5-small`. Đợi lệnh tải xong hoàn toàn rồi mới mở `http://localhost:3000`.
 - **Mới thêm tài khoản lên Supabase nhưng UI chưa nhận**: Backend giữ RAM cache whitelist/chiến dịch trong `CampaignCacheService`. Hãy khởi động lại `python app.py` để Backend tải bản snapshot mới nhất từ Supabase.
 - **Lớp Gemini báo `UNAVAILABLE` dù có `GEMINI_API_KEY`**: Có thể do giới hạn tần suất (rate limit) của free-tier hoặc mạng chặn tới `generativelanguage.googleapis.com`; các tính năng đối chiếu deterministic (VietQR, OCR, Supabase) vẫn chạy bình thường.
+- **Ép chạy CPU khi gặp sự cố GPU/driver trên máy NVIDIA**: Đặt `DG_DEVICE=cpu` (hoặc `DG_OCR_DEVICE=cpu`) trong `.env` rồi chạy lại `python app.py`.
 
 ---
 
@@ -169,4 +178,5 @@ npm run typecheck
 - [CONTRACT.md](CONTRACT.md) — Hợp đồng dữ liệu, HTTP API, enum trạng thái và kết nối Supabase PostgreSQL
 - [AGENTS.md](AGENTS.md) — Quy ước quyền ghi, phối hợp nhóm và kỷ luật commit
 - [ai/README.md](ai/README.md) — Chi tiết kỹ thuật nội bộ của AI Worker
+- [ai/PERFORMANCE.md](ai/PERFORMANCE.md) — Báo cáo đo hiệu năng CPU/GPU, VRAM 9 mốc & ORT profiling
 - [ai/AGENTS.md](ai/AGENTS.md) — Quy ước coding & danh sách Skills cho AI Engineer

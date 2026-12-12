@@ -2,19 +2,38 @@
 
 import itertools
 import sqlite3
+from contextlib import asynccontextmanager
 from time import perf_counter
 from typing import Annotated
 
 from fastapi import FastAPI, File, Form, HTTPException, Response, UploadFile
 
-from . import article_store, db_store, image_hash
+from . import article_store, db_store, embeddings, image_hash, ocr
 from .assistant import assist
 from .discovery import discover, match_official_accounts
-from .engine import BANKS, CAMPAIGNS, analyze, decode, extract, parse_qr, words
+from .engine import (
+    BANKS,
+    CAMPAIGNS,
+    analyze,
+    decode_image,
+    extract,
+    in_test_harness,
+    open_image,
+    parse_qr,
+    words,
+)
 from .ocr import recognize_with_fallback
 from .similarity import closest, references, signature
 
-app = FastAPI(title="DonateGuard AI", version="0.6")
+
+@asynccontextmanager
+async def _lifespan(_app: FastAPI):
+    if not in_test_harness():
+        ocr.warmup_ocr()
+    yield
+
+
+app = FastAPI(title="DonateGuard AI", version="0.7", lifespan=_lifespan)
 MAX_IMAGE = 5 * 1024 * 1024
 Text = Annotated[str, Form(max_length=12000)]
 Images = Annotated[list[UploadFile] | None, File()]
@@ -24,6 +43,15 @@ Payload = Annotated[str, Form(max_length=4096)]
 @app.get("/health")
 def health():
     return {"status": "ok"}
+
+
+@app.get("/ready")
+def ready():
+    status = ocr.runtime_status()
+    return {
+        "status": "ready" if status["ready"] else "degraded",
+        "ocr": status,
+    }
 
 
 def account(pair):
@@ -52,24 +80,27 @@ def read_inputs(text, images, raw, need_ocr):
         if len(blob) > MAX_IMAGE:
             raise HTTPException(413, "Ảnh vượt 5 MiB.")
         try:
-            accounts, issues = decode(blob)
-            hashes = image_hash.compute_hashes(blob)
-            if hashes:
-                img_hashes.append(
-                    {
-                        "file_index": i - 1,
-                        "phash_hex": hashes["phash"],
-                        "dhash_hex": hashes["dhash"],
-                        "phash": hashes["phash"],
-                        "dhash": hashes["dhash"],
-                    }
-                )
-            if need_ocr:
-                result = recognize_with_fallback(blob, require_account=True)
-                if result is None:
-                    warnings.append(f"Ảnh {i}: OCR chưa sẵn sàng.")
-                elif result:
-                    ocr_lines.append(result)
+            with open_image(blob) as im:
+                accounts, issues = decode_image(im)
+                hashes = image_hash.compute_hashes_from_image(im)
+                if hashes:
+                    img_hashes.append(
+                        {
+                            "file_index": i - 1,
+                            "phash_hex": hashes["phash"],
+                            "dhash_hex": hashes["dhash"],
+                            "phash": hashes["phash"],
+                            "dhash": hashes["dhash"],
+                        }
+                    )
+                if need_ocr:
+                    result = recognize_with_fallback(
+                        blob, image=im, require_account=True
+                    )
+                    if result is None:
+                        warnings.append(f"Ảnh {i}: OCR chưa sẵn sàng.")
+                    elif result:
+                        ocr_lines.append(result)
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
         pairs.extend(p for p in accounts if p not in pairs)
@@ -230,7 +261,8 @@ def check(
     db_snapshot = db_store.load_snapshot()
     catalog, all_refs = _merge_catalog_and_refs(references(), db_snapshot)
 
-    candidate = closest(content, all_refs)
+    query_vec = embeddings.embed_query(content) if embeddings.is_enabled() else None
+    candidate = closest(content, all_refs, query_vec=query_vec)
     similar_id = None
     if candidate:
         threshold = 84 if candidate.get("method") == "multilingual_e5_small_v1" else 85
@@ -342,6 +374,8 @@ def check(
     except (sqlite3.Error, OSError, ValueError):
         extra = []
         result["source_error"] = True
-    result["similarity"] = closest(content, all_refs + extra, result["campaign"])
+    result["similarity"] = closest(
+        content, all_refs + extra, result["campaign"], query_vec=query_vec
+    )
     result["ms"] = round((perf_counter() - started) * 1000, 1)
     return result

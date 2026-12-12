@@ -32,7 +32,7 @@ def compare(a, b):
     )
 
 
-def closest(text, records, campaign=None, *, use_semantic=None):
+def closest(text, records, campaign=None, *, use_semantic=None, query_vec=None):
     query = signature(text)
     best_lex = None
     for doc in records:
@@ -55,7 +55,9 @@ def closest(text, records, campaign=None, *, use_semantic=None):
     if not sem_enabled:
         return best_lex
 
-    sem_match = embeddings.semantic_best(text, records, campaign=campaign)
+    sem_match = embeddings.semantic_best(
+        text, records, campaign=campaign, query_vec=query_vec
+    )
     if sem_match is None:
         return best_lex
 

@@ -217,7 +217,7 @@ class UpgradesTests(unittest.TestCase):
             },
         )
 
-    def test_root_launcher_prefers_root_venv_and_supports_ai_venv(self):
+    def test_root_launcher_uses_strict_root_venv_and_fingerprint_skip(self):
         launcher_path = Path(__file__).resolve().parents[2] / "app.py"
         spec = importlib.util.spec_from_file_location("root_launcher", launcher_path)
         launcher = importlib.util.module_from_spec(spec)
@@ -229,27 +229,14 @@ class UpgradesTests(unittest.TestCase):
             root = Path(tmp)
             ai_dir = root / "ai"
             ai_dir.mkdir(parents=True)
-            root_py = launcher._venv_python(root / ".venv")
-            ai_py = launcher._venv_python(ai_dir / ".venv")
+            req = root / "requirements.txt"
+            req.write_text("fastapi==0.168.0\n", encoding="utf-8")
 
-            ai_py.parent.mkdir(parents=True)
-            ai_py.write_text("", encoding="utf-8")
+            # Legacy ai/.venv and external VIRTUAL_ENV must be ignored completely.
+            legacy_py = launcher._venv_python(ai_dir / ".venv")
+            legacy_py.parent.mkdir(parents=True)
+            legacy_py.write_text("", encoding="utf-8")
 
-            with (
-                patch.object(launcher, "ROOT", root),
-                patch.object(launcher, "AI_DIR", ai_dir),
-                patch.object(launcher, "_has_ai_runtime", return_value=True),
-            ):
-                self.assertEqual(launcher.ensure_ai_python({}), ai_py)
-
-                root_py.parent.mkdir(parents=True)
-                root_py.write_text("", encoding="utf-8")
-                self.assertEqual(launcher.ensure_ai_python({}), root_py)
-
-        with tempfile.TemporaryDirectory() as tmp2:
-            root2 = Path(tmp2)
-            ai_dir2 = root2 / "ai"
-            ai_dir2.mkdir(parents=True)
             calls = []
 
             def fake_run(cmd, **_kwargs):
@@ -258,15 +245,202 @@ class UpgradesTests(unittest.TestCase):
                     target_py = launcher._venv_python(Path(cmd[3]))
                     target_py.parent.mkdir(parents=True, exist_ok=True)
                     target_py.write_text("", encoding="utf-8")
+                return type("P", (), {"returncode": 0, "stdout": "", "stderr": ""})()
 
             with (
-                patch.object(launcher, "ROOT", root2),
-                patch.object(launcher, "AI_DIR", ai_dir2),
+                patch.object(launcher, "ROOT", root),
+                patch.object(launcher, "AI_DIR", ai_dir),
+                patch.object(launcher, "ROOT_VENV", root / ".venv"),
+                patch.object(launcher, "REQUIREMENTS_FILE", req),
                 patch.object(launcher.subprocess, "run", side_effect=fake_run),
+                patch.object(
+                    launcher,
+                    "_inspect_venv_health",
+                    return_value={"ok": True, "ort_cpu": "1.26.0", "ort_gpu": None},
+                ),
+                patch.object(launcher, "_run_pip_check", return_value=(True, "")),
             ):
-                selected = launcher.ensure_ai_python({})
+                selected = launcher.ensure_ai_python(
+                    {"DG_DEVICE": "cpu", "VIRTUAL_ENV": str(root / "external_venv")}
+                )
+                self.assertEqual(selected, launcher._venv_python(root / ".venv"))
+                self.assertTrue(
+                    any(len(c) >= 3 and c[1:3] == ["-m", "venv"] for c in calls)
+                )
 
-            self.assertEqual(selected, launcher._venv_python(root2 / ".venv"))
-            self.assertEqual(len(calls), 2)
-            self.assertEqual(calls[0][1:3], ["-m", "venv"])
-            self.assertEqual(calls[1][1:4], ["-m", "pip", "install"])
+                # Second call with matching fingerprint must skip pip & venv creation.
+                calls.clear()
+                selected_again = launcher.ensure_ai_python({"DG_DEVICE": "cpu"})
+                self.assertEqual(selected_again, selected)
+                self.assertEqual(calls, [])
+
+    def test_root_launcher_env_derivation_archive_guard_and_doctor_redaction(self):
+        import zipfile
+        from contextlib import redirect_stdout
+
+        launcher_path = Path(__file__).resolve().parents[2] / "app.py"
+        spec = importlib.util.spec_from_file_location("root_launcher", launcher_path)
+        launcher = importlib.util.module_from_spec(spec)
+        assert spec.loader is not None
+        sys.modules["root_launcher"] = launcher
+        spec.loader.exec_module(launcher)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ai_dir = root / "ai"
+            ai_dir.mkdir(parents=True)
+            (root / ".env").write_text(
+                'DATABASE_URL="postgresql://postgres.ref:SuperSecretPass!@db.example:5432/postgres"\n'
+                "SUPABASE_DB_URL=\n"
+                "SUPABASE_DB_USER=\n"
+                "SUPABASE_DB_PASSWORD=\n"
+                "GEMINI_API_KEY=secret-gemini-token\n",
+                encoding="utf-8",
+            )
+            clean_env = {
+                k: v
+                for k, v in os.environ.items()
+                if k
+                not in {
+                    "DATABASE_URL",
+                    "SUPABASE_DB_URL",
+                    "SUPABASE_DB_USER",
+                    "SUPABASE_DB_PASSWORD",
+                    "GEMINI_API_KEY",
+                }
+            }
+            with (
+                patch.object(launcher, "ROOT", root),
+                patch.object(launcher, "AI_DIR", ai_dir),
+                patch.object(launcher, "ROOT_VENV", root / ".venv"),
+                patch.dict(os.environ, clean_env, clear=True),
+            ):
+                loaded = launcher.load_root_env()
+                self.assertEqual(
+                    loaded["SUPABASE_DB_URL"],
+                    "jdbc:postgresql://db.example:5432/postgres?prepareThreshold=0",
+                )
+                self.assertEqual(loaded["SUPABASE_DB_USER"], "postgres.ref")
+                self.assertEqual(loaded["SUPABASE_DB_PASSWORD"], "SuperSecretPass!")
+
+                buf = io.StringIO()
+                with (
+                    patch.object(launcher, "find_jdk25", return_value=None),
+                    patch.object(launcher, "find_node_dir", return_value=None),
+                    redirect_stdout(buf),
+                ):
+                    rc = launcher.run_doctor(loaded)
+                self.assertEqual(rc, 0)
+                out = buf.getvalue()
+                self.assertNotIn("SuperSecretPass!", out)
+                self.assertNotIn("secret-gemini-token", out)
+                self.assertIn('"DATABASE_URL": true', out)
+
+            bad_zip = root / "traversal.zip"
+            with zipfile.ZipFile(bad_zip, "w") as zf:
+                zf.writestr("../escape.txt", "bad")
+            with self.assertRaises(ValueError):
+                launcher._safe_extract_archive(bad_zip, root / "extract_dest")
+
+    def test_ocr_device_modes_auto_fallback_and_oom_retry(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        png = synthetic_png()
+        ocr.reset_runtime()
+        try:
+            with (
+                patch.dict(os.environ, {"DG_DEVICE": "auto"}),
+                patch("tesserocr.PyTessBaseAPI", side_effect=ImportError),
+                patch(
+                    "app.ocr._build_rapidocr",
+                    side_effect=[
+                        RuntimeError("missing cudnn_engines_tensor_ir64_9.dll"),
+                        (
+                            lambda _arr: type("R", (), {"txts": ("STK 4338 MB",)})(),
+                            {"det": ["CPUExecutionProvider"], "rec": ["CPUExecutionProvider"]},
+                            {},
+                            4,
+                        ),
+                    ],
+                ),
+                patch("onnxruntime.get_available_providers", return_value=["CUDAExecutionProvider", "CPUExecutionProvider"]),
+            ):
+                txt = ocr.recognize_with_fallback(png, require_account=True)
+                self.assertEqual(txt, "STK 4338 MB")
+                st = ocr.runtime_status()
+                self.assertEqual(st["active_device"], "cpu")
+                self.assertEqual(st["batch_size"], 4)
+                self.assertIn("RuntimeError", st["fallback_reason"])
+
+            ocr.reset_runtime()
+            with (
+                patch.dict(os.environ, {"DG_OCR_DEVICE": "cuda", "DG_DEVICE": "cpu"}),
+                patch(
+                    "onnxruntime.get_available_providers",
+                    return_value=["CPUExecutionProvider"],
+                ),
+                self.assertRaises(RuntimeError),
+            ):
+                ocr.warmup_ocr()
+
+            # Mid-inference CUDA OOM retries once on CPU under DG_DEVICE=auto
+            ocr.reset_runtime()
+
+            def _oom_gpu(_arr):
+                raise RuntimeError("CUDA out of memory")
+
+            def _ok_cpu(_arr):
+                return type("R", (), {"txts": ("STK 0010000000355 VCB",)})()
+
+            with (
+                patch.dict(os.environ, {"DG_DEVICE": "auto", "DG_OCR_DEVICE": "auto"}),
+                patch("onnxruntime.get_available_providers", return_value=["CUDAExecutionProvider", "CPUExecutionProvider"]),
+                patch(
+                    "app.ocr._build_rapidocr",
+                    side_effect=[
+                        (
+                            _oom_gpu,
+                            {"det": ["CUDAExecutionProvider"], "rec": ["CUDAExecutionProvider"]},
+                            {"det": {"arena_extend_strategy": "kSameAsRequested", "cudnn_conv_use_max_workspace": "0"}},
+                            4,
+                        ),
+                        (
+                            _ok_cpu,
+                            {"det": ["CPUExecutionProvider"], "rec": ["CPUExecutionProvider"]},
+                            {},
+                            4,
+                        ),
+                    ],
+                ),
+            ):
+                res = ocr.recognize_rapidocr(png)
+                self.assertEqual(res, "STK 0010000000355 VCB")
+                self.assertEqual(ocr.runtime_status()["active_device"], "cpu")
+
+            # Concurrency check on fake CPU engine
+            ocr.reset_runtime()
+            with (
+                patch.dict(os.environ, {"DG_OCR_DEVICE": "cpu", "DG_OCR_BATCH_SIZE": "4"}),
+                patch(
+                    "app.ocr._build_rapidocr",
+                    return_value=(
+                        _ok_cpu,
+                        {"det": ["CPUExecutionProvider"], "rec": ["CPUExecutionProvider"]},
+                        {},
+                        4,
+                    ),
+                ),
+            ):
+                with ThreadPoolExecutor(max_workers=4) as pool:
+                    outs = list(pool.map(lambda _i: ocr.recognize_rapidocr(png), range(8)))
+                self.assertEqual(outs, ["STK 0010000000355 VCB"] * 8)
+
+            # Independent embedding device defaults to CPU even when DG_DEVICE=auto
+            from app import embeddings
+
+            with patch.dict(os.environ, {"DG_DEVICE": "auto"}, clear=False):
+                os.environ.pop("DG_EMBEDDING_DEVICE", None)
+                self.assertEqual(embeddings._target_device(), "cpu")
+                self.assertEqual(ocr.requested_batch_size(), 4)
+        finally:
+            ocr.reset_runtime()

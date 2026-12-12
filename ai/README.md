@@ -16,9 +16,9 @@ Worker tiếp nhận văn bản, ảnh hoặc chuỗi QR từ Backend để trí
 ```text
 ai/
 ├── app/
-│   ├── main.py            # FastAPI endpoints (/health, /v1/extract, /v1/analyze-ai, /v1/check)
+│   ├── main.py            # FastAPI endpoints (/health, /ready, /v1/extract, /v1/analyze-ai, /v1/check)
 │   ├── engine.py          # Chuẩn hóa tiếng Việt, trích STK, bảng NAPAS BIN, giải mã VietQR (CRC-16/TLV), phân tích đối chiếu
-│   ├── ocr.py             # OCR tiếng Việt 2 tầng: tesserocr (tầng 1) + rapidocr-onnxruntime (tầng 2 fallback)
+│   ├── ocr.py             # OCR tiếng Việt 2 tầng: tesserocr (tầng 1) + RapidOCR CUDA/CPU (tầng 2 fallback)
 │   ├── image_hash.py      # Băm ảnh pHash/dHash và đối chiếu khoảng cách Hamming với verified_campaigns
 │   ├── embeddings.py      # Vector ngữ nghĩa bằng intfloat/multilingual-e5-small (hỗ trợ mirror SHA-256 fallback)
 │   ├── similarity.py      # Hybrid similarity: word_pair_v1 + intfloat/multilingual-e5-small
@@ -31,9 +31,11 @@ ai/
 │   ├── curated/           # Kho mẫu thử nghiệm (campaigns.json, fingerprints.json)
 │   └── inbox/             # Chỉ mục bài báo tham khảo (articles.csv)
 ├── scripts/
+│   ├── benchmark_ai.py    # Script benchmark hiệu năng, VRAM 9 mốc & ORT profiling
 │   └── seed_supabase.py   # Đồng bộ dữ liệu quỹ chính thống từ campaigns.json vào Supabase (idempotent)
 ├── tests/                 # Bộ kiểm thử đơn vị & luồng tích hợp (kèm conftest.py chạy từ mọi thư mục)
 ├── run.py                 # Entrypoint đa nền tảng (chạy được từ gốc repo lẫn trong ai/)
+├── PERFORMANCE.md         # Báo cáo đo hiệu năng CPU/GPU, VRAM & ORT profiling
 ├── AGENTS.md              # Quy ước & danh sách Antigravity Skills cho AI Engineer
 └── README.md              # Tài liệu hướng dẫn chi tiết cho AI Worker
 ```
@@ -42,47 +44,48 @@ ai/
 
 ---
 
-## 2. Cài đặt & chạy nhanh trên máy bất kỳ
+## 2. Cài đặt & chạy nhanh bằng môi trường gốc (`OpenToWork/.venv`)
 
 Từ thư mục gốc repo `OpenToWork/` (Windows PowerShell):
 
 ```powershell
-# 1. Tạo môi trường ảo và chỉ cần cài requirements.txt ở gốc
-py -3.12 -m venv ai\.venv
-.\ai\.venv\Scripts\python.exe -m pip install -r requirements.txt
-.\ai\.venv\Scripts\python.exe -m pip check
+# 1. Tạo môi trường ảo duy nhất ở gốc (hoặc để python app.py tự tạo & cấu hình CUDA/CPU)
+py -3.12 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe -m pip check
 
 # 2. Chạy AI Worker ngay (hoạt động cả khi chưa có .env)
-.\ai\.venv\Scripts\python.exe ai\run.py
+.\.venv\Scripts\python.exe ai\run.py
 ```
 
 Hoặc trên macOS / Linux:
 
 ```bash
-python3 -m venv ai/.venv
-ai/.venv/bin/python -m pip install -r requirements.txt
-ai/.venv/bin/python ai/run.py
+python3 -m venv .venv
+./.venv/bin/python -m pip install -r requirements.txt
+./.venv/bin/python ai/run.py
 ```
 
-Mở Swagger UI để kiểm thử trực quan: **http://127.0.0.1:8000/docs**
+Mở Swagger UI để kiểm thử trực quan: **http://127.0.0.1:8000/docs** (hoặc kiểm tra readiness GPU/CPU tại `/ready`).
 
 ### Tùy chọn: Nạp `.env`, pre-cache model E5 & seed Supabase
 - Sao chép `..\.env.example` thành `..\.env` để bật `DATABASE_URL` và `GEMINI_API_KEY`.
 - Pre-cache model `intfloat/multilingual-e5-small`:
-  `.\.venv\Scripts\python.exe -m app.embeddings` (từ `ai/`)
+  `..\.venv\Scripts\python.exe -m app.embeddings` (từ `ai/`)
 - Đồng bộ dữ liệu chính thống từ `ai/data/curated/campaigns.json` vào Supabase:
-  `.\.venv\Scripts\python.exe scripts\seed_supabase.py` (từ `ai/`)
+  `..\.venv\Scripts\python.exe scripts\seed_supabase.py` (từ `ai/`)
 
 ---
 
 ## 3. Kiểm thử & Chất lượng mã nguồn
 
-Từ `D:\OpenToWork\ai` (cần cài `..\requirements-dev.txt`):
+Từ `D:\OpenToWork\ai` (cần cài `..\requirements-dev.txt` vào `OpenToWork/.venv`):
 
 ```powershell
-.\.venv\Scripts\python.exe -m ruff check app tests scripts run.py
-.\.venv\Scripts\python.exe -m unittest discover -s tests -v
-.\.venv\Scripts\python.exe -m pytest -q
+..\.venv\Scripts\python.exe -m pip check
+..\.venv\Scripts\python.exe -m ruff check app tests scripts run.py ..\app.py
+..\.venv\Scripts\python.exe -m unittest discover -s tests -v
+..\.venv\Scripts\python.exe -m pytest -q
 ```
 
 - Test mặc định dùng fixture tổng hợp, mock Gemini/Supabase và chạy hoàn toàn offline.

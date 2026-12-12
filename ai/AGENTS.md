@@ -6,7 +6,7 @@ Tệp này bổ sung quy tắc làm việc chuyên biệt cho module `ai/` (thu�
 
 - **Chỉ ghi vào phạm vi được phân công**: Tuân thủ bảng quyền đường dẫn trong [AGENTS.md gốc](../AGENTS.md) (Long phụ trách `ai/**`, `requirements*.txt`, `CONTRACT.md` và điều phối các tệp gốc dùng chung; không tự ý sửa `backend/**` hay `frontend/**`).
 - **Không commit bí mật hoặc dữ liệu riêng**:
-  - Tuyệt đối không đưa `.env` (ở gốc hoặc `ai/.env`), khóa `GEMINI_API_KEY`, ảnh người dùng (`DG_TEST_IMAGE`), `ai/.venv/`, `ai/data/articles.sqlite3` hoặc `HANDOFF.md` lên Git.
+  - Tuyệt đối không đưa `.env` (ở gốc hoặc `ai/.env`), khóa `GEMINI_API_KEY`, ảnh người dùng (`DG_TEST_IMAGE`), `.venv/` (ở gốc hoặc `ai/.venv/` cũ), `ai/data/articles.sqlite3` hoặc `HANDOFF.md` lên Git.
   - Trước mỗi lần commit, kiểm tra `git status --short`, `git diff --cached --name-only` và xác nhận `git check-ignore -v .env`.
 
 ## 2. Bất biến kỹ thuật của DonateGuard AI
@@ -32,17 +32,21 @@ Sử dụng các Global Skills đã cài sẵn (tự động điều phối qua 
 
 ## 4. Lệnh kiểm tra chuẩn trước khi bàn giao
 
-Chạy từ thư mục `D:\OpenToWork\ai`:
+Môi trường Python duy nhất của dự án nằm ở thư mục gốc `D:\OpenToWork\.venv` (không tạo hoặc dùng `ai/.venv`). Chạy từ thư mục `D:\OpenToWork\ai`:
 
 ```powershell
-.\.venv\Scripts\python.exe -m pip check
-.\.venv\Scripts\python.exe -m ruff check app tests
-.\.venv\Scripts\python.exe -m unittest discover -s tests -v
-.\.venv\Scripts\python.exe -m pytest -q
+..\.venv\Scripts\python.exe -m pip check
+..\.venv\Scripts\python.exe -m ruff check app tests scripts run.py ..\app.py
+..\.venv\Scripts\python.exe -m unittest discover -s tests -v
+..\.venv\Scripts\python.exe -m pytest -q
 ```
 
-Chạy server cục bộ để kiểm thử tích hợp (nhớ **tắt tiến trình chạy thử ngay sau khi kiểm tra xong** để không để sót server chạy ngầm):
+Chạy server cục bộ hoặc kiểm tra môi trường từ gốc repo `D:\OpenToWork` (nhớ **tắt tiến trình chạy thử ngay sau khi kiểm tra xong** để không để sót server chạy ngầm):
 
 ```powershell
-.\.venv\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8000 --no-access-log
+# Kiểm tra thiết bị GPU/CPU, ORT providers và môi trường (không in secret)
+python app.py --doctor
+
+# Chạy riêng AI Worker ở port 8000 (từ ai/)
+..\.venv\Scripts\python.exe run.py
 ```

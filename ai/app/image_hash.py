@@ -6,6 +6,20 @@ import imagehash
 from PIL import Image, ImageOps
 
 
+def compute_hashes_from_image(im: Image.Image) -> dict[str, str] | None:
+    """Compute pHash and dHash hex strings from an already-normalized PIL image."""
+    try:
+        if im.width * im.height > Image.MAX_IMAGE_PIXELS:
+            return None
+        normalized = im if im.mode == "RGB" else im.convert("RGB")
+        return {
+            "phash": str(imagehash.phash(normalized)),
+            "dhash": str(imagehash.dhash(normalized)),
+        }
+    except (OSError, ValueError, Image.DecompressionBombError, SyntaxError):
+        return None
+
+
 def compute_hashes(blob: bytes) -> dict[str, str] | None:
     """Compute pHash and dHash hex strings for an uploaded JPEG/PNG/WEBP image."""
     try:
@@ -13,10 +27,7 @@ def compute_hashes(blob: bytes) -> dict[str, str] | None:
             if im.width * im.height > Image.MAX_IMAGE_PIXELS:
                 return None
             normalized = ImageOps.exif_transpose(im).convert("RGB")
-            return {
-                "phash": str(imagehash.phash(normalized)),
-                "dhash": str(imagehash.dhash(normalized)),
-            }
+            return compute_hashes_from_image(normalized)
     except (OSError, ValueError, Image.DecompressionBombError, SyntaxError):
         return None
 

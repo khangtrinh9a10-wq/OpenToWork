@@ -216,19 +216,23 @@ def parse_qr(raw):
         return None, "Cấu trúc VietQR không hợp lệ hoặc chưa được hỗ trợ."
 
 
-def decode(image):
+def open_image(blob):
     try:
-        with Image.open(io.BytesIO(image), formats=["PNG", "JPEG", "WEBP"]) as im:
+        with Image.open(io.BytesIO(blob), formats=["PNG", "JPEG", "WEBP"]) as im:
             if im.width * im.height > Image.MAX_IMAGE_PIXELS:
                 raise ValueError
-            gray = ImageOps.grayscale(im)
-            codes = zxingcpp.read_barcodes(gray, formats=zxingcpp.BarcodeFormat.QRCode)
-            if not codes:
-                codes = zxingcpp.read_barcodes(
-                    ImageOps.autocontrast(gray), formats=zxingcpp.BarcodeFormat.QRCode
-                )
+            return ImageOps.exif_transpose(im).copy()
     except (OSError, ValueError, Image.DecompressionBombError, SyntaxError) as exc:
         raise ValueError("Ảnh không hợp lệ hoặc vượt 16 triệu điểm ảnh.") from exc
+
+
+def decode_image(im):
+    gray = ImageOps.grayscale(im)
+    codes = zxingcpp.read_barcodes(gray, formats=zxingcpp.BarcodeFormat.QRCode)
+    if not codes:
+        codes = zxingcpp.read_barcodes(
+            ImageOps.autocontrast(gray), formats=zxingcpp.BarcodeFormat.QRCode
+        )
     if not codes:
         return [], ["Không đọc được QR. Thử tải ảnh rõ hơn hoặc dán STK vào ô văn bản."]
     accounts, warnings = [], []
@@ -239,6 +243,11 @@ def decode(image):
         elif pair not in accounts:
             accounts.append(pair)
     return accounts, warnings
+
+
+def decode(image):
+    with open_image(image) as im:
+        return decode_image(im)
 
 
 def analyze(text, image=None, *, scanned=None, records=None, similar_id=None):

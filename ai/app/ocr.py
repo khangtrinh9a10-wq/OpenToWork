@@ -1,12 +1,397 @@
-"""Local Vietnamese OCR (tesserocr Tier-1 + rapidocr-onnxruntime Tier-2 fallback). Never substitutes for decoding a QR."""
+"""Local Vietnamese OCR (tesserocr Tier-1 + RapidOCR GPU/CPU Tier-2 fallback).
+
+Never substitutes for decoding a QR. Supports independent configuration via:
+DG_DEVICE, DG_OCR_DEVICE, DG_OCR_CONCURRENCY, and DG_OCR_BATCH_SIZE.
+"""
+
+from __future__ import annotations
 
 import io
+import logging
+import os
+import sys
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
-from PIL import Image, ImageOps
+from PIL import Image, ImageDraw, ImageOps
 
 from .engine import ROOT, extract
 
+log = logging.getLogger(__name__)
+
+_LOCK = threading.RLock()
+_THREAD_LOCAL = threading.local()
 _RAPID_OCR = None
+_RAPID_CONCURRENCY: threading.BoundedSemaphore | None = None
+_CUDA_EXECUTOR: ThreadPoolExecutor | None = None
+_CUDA_PRELOADED = False
+_DLL_HANDLES: list[object] = []
+
+_DET_MEM_LIMIT_BYTES = 512 * 1024 * 1024
+_REC_MEM_LIMIT_BYTES = 1536 * 1024 * 1024
+_DEFAULT_BATCH_SIZE = 4
+_DEFAULT_ARENA_STRATEGY = "kNextPowerOfTwo"
+
+try:
+    from rapidocr.inference_engine.onnxruntime.main import (
+        ONNXRuntimeError as _OrtWrapErr,
+    )
+except ImportError:  # pragma: no cover - fallback when rapidocr unavailable
+    _OrtWrapErr = RuntimeError
+
+_INFER_ERRORS = (RuntimeError, _OrtWrapErr)
+
+_STATE: dict[str, object] = {
+    "ready": False,
+    "requested_device": "auto",
+    "active_device": "uninitialized",
+    "batch_size": _DEFAULT_BATCH_SIZE,
+    "concurrency": 1,
+    "providers": {},
+    "cuda_ep_options": {},
+    "fallback_reason": None,
+    "engine": "rapidocr",
+    "tesserocr_available": False,
+}
+
+
+def requested_device() -> str:
+    """Return requested OCR device from DG_OCR_DEVICE, falling back to DG_DEVICE."""
+    raw = os.getenv("DG_OCR_DEVICE")
+    if raw is None or not raw.strip():
+        raw = os.getenv("DG_DEVICE", "auto")
+    val = raw.strip().lower() or "auto"
+    if val not in {"auto", "cpu", "cuda"}:
+        raise ValueError(f"Unsupported DG_OCR_DEVICE/DG_DEVICE value: {val!r}")
+    return val
+
+
+def requested_batch_size() -> int:
+    """Return RapidOCR recognition batch size (default 4, never 16)."""
+    raw = os.getenv("DG_OCR_BATCH_SIZE", str(_DEFAULT_BATCH_SIZE)).strip()
+    if not raw:
+        return _DEFAULT_BATCH_SIZE
+    val = int(raw)
+    if val < 1 or val > 32:
+        raise ValueError(f"Unsupported DG_OCR_BATCH_SIZE value: {val!r}")
+    return val
+
+
+def runtime_status() -> dict[str, object]:
+    """Return a non-sensitive snapshot of OCR engine readiness, limits, and providers."""
+    with _LOCK:
+        return {
+            "ready": bool(_STATE["ready"]),
+            "requested_device": _STATE["requested_device"],
+            "active_device": _STATE["active_device"],
+            "batch_size": _STATE["batch_size"],
+            "concurrency": _STATE["concurrency"],
+            "providers": dict(_STATE["providers"]),  # type: ignore[arg-type]
+            "cuda_ep_options": dict(_STATE["cuda_ep_options"]),  # type: ignore[arg-type]
+            "fallback_reason": _STATE["fallback_reason"],
+            "engine": _STATE["engine"],
+            "tesserocr_available": bool(_STATE["tesserocr_available"]),
+        }
+
+
+def reset_runtime() -> None:
+    """Reset cached OCR singleton state (intended for unit tests)."""
+    global _RAPID_OCR, _RAPID_CONCURRENCY, _CUDA_EXECUTOR
+    with _LOCK:
+        _RAPID_OCR = None
+        _RAPID_CONCURRENCY = None
+        if _CUDA_EXECUTOR is not None:
+            _CUDA_EXECUTOR.shutdown(wait=False)
+            _CUDA_EXECUTOR = None
+        _STATE.update(
+            {
+                "ready": False,
+                "requested_device": requested_device(),
+                "active_device": "uninitialized",
+                "batch_size": _DEFAULT_BATCH_SIZE,
+                "concurrency": 1,
+                "providers": {},
+                "cuda_ep_options": {},
+                "fallback_reason": None,
+                "tesserocr_available": False,
+            }
+        )
+
+
+def _sanitize_reason(exc: BaseException) -> str:
+    msg = f"{type(exc).__name__}: {exc}".strip()
+    return msg.splitlines()[0][:220]
+
+
+def preload_cuda_dlls() -> None:
+    """Register nvidia/*/bin directories on Windows and call ort.preload_dlls once."""
+    global _CUDA_PRELOADED
+    if _CUDA_PRELOADED:
+        return
+    with _LOCK:
+        if _CUDA_PRELOADED:
+            return
+        import onnxruntime as ort
+
+        if os.name == "nt":
+            candidates: list[Path] = []
+            for base in (
+                Path(sys.prefix) / "Lib" / "site-packages" / "nvidia",
+                Path(ort.__file__).resolve().parents[1] / "nvidia",
+            ):
+                if base.is_dir():
+                    for bin_dir in sorted(base.glob("*/bin")):
+                        if bin_dir.is_dir():
+                            candidates.append(bin_dir)
+            path_parts = os.environ.get("PATH", "").split(os.pathsep)
+            added_dirs: list[str] = []
+            for d in candidates:
+                ds = str(d)
+                if ds not in added_dirs:
+                    added_dirs.append(ds)
+                    if hasattr(os, "add_dll_directory"):
+                        try:
+                            _DLL_HANDLES.append(os.add_dll_directory(ds))
+                        except OSError:
+                            pass
+            missing_in_path = [ds for ds in added_dirs if ds not in path_parts]
+            if missing_in_path:
+                os.environ["PATH"] = (
+                    os.pathsep.join(missing_in_path)
+                    + os.pathsep
+                    + os.environ.get("PATH", "")
+                )
+
+        if hasattr(ort, "preload_dlls"):
+            try:
+                ort.preload_dlls(cuda=True, cudnn=True)
+            except TypeError:
+                ort.preload_dlls()
+        _CUDA_PRELOADED = True
+
+
+def _inspect_sessions(engine: object) -> tuple[dict[str, list[str]], dict[str, dict[str, str]]]:
+    providers: dict[str, list[str]] = {}
+    ep_opts: dict[str, dict[str, str]] = {}
+    keys = (
+        "arena_extend_strategy",
+        "cudnn_conv_algo_search",
+        "cudnn_conv_use_max_workspace",
+        "gpu_mem_limit",
+    )
+    for stage, attr in (("det", "text_det"), ("cls", "text_cls"), ("rec", "text_rec")):
+        comp = getattr(engine, attr, None)
+        for holder_name in ("session", "infer"):
+            holder = getattr(comp, holder_name, None)
+            sess = getattr(holder, "session", None)
+            if sess is not None and hasattr(sess, "get_providers"):
+                providers[stage] = list(sess.get_providers())
+                if hasattr(sess, "get_provider_options"):
+                    cu_cfg = sess.get_provider_options().get("CUDAExecutionProvider")
+                    if isinstance(cu_cfg, dict):
+                        ep_opts[stage] = {k: str(cu_cfg[k]) for k in keys if k in cu_cfg}
+                break
+    return providers, ep_opts
+
+
+def _synthetic_warmup_array():
+    import numpy as np
+
+    im = Image.new("RGB", (320, 96), "white")
+    draw = ImageDraw.Draw(im)
+    draw.text((24, 30), "STK 4338 MB", fill="black")
+    return np.asarray(im)
+
+
+def _configure_concurrency(active_device: str) -> int:
+    global _RAPID_CONCURRENCY, _CUDA_EXECUTOR
+    raw = os.getenv("DG_OCR_CONCURRENCY", "").strip()
+    if raw.isdigit() and int(raw) > 0:
+        limit = int(raw)
+    else:
+        limit = 1 if active_device == "cuda" else 2
+    _RAPID_CONCURRENCY = threading.BoundedSemaphore(limit)
+    if active_device == "cuda":
+        if _CUDA_EXECUTOR is None:
+            _CUDA_EXECUTOR = ThreadPoolExecutor(
+                max_workers=limit, thread_name_prefix="dg-ocr-cuda"
+            )
+    elif _CUDA_EXECUTOR is not None:
+        _CUDA_EXECUTOR.shutdown(wait=False)
+        _CUDA_EXECUTOR = None
+    return limit
+
+
+def _build_rapidocr(*, use_cuda: bool):
+    from omegaconf import OmegaConf
+    from rapidocr import RapidOCR
+    from rapidocr.ch_ppocr_cls import TextClassifier
+
+    batch_size = requested_batch_size()
+    cpu_threads = min(8, max(2, (os.cpu_count() or 4) // 2))
+    params: dict[str, object] = {
+        "Global.log_level": "warning",
+        "Cls.cls_batch_num": batch_size,
+        "Rec.rec_batch_num": batch_size,
+    }
+    if use_cuda:
+        preload_cuda_dlls()
+        arena_strategy = (
+            os.getenv("DG_OCR_ARENA_STRATEGY", _DEFAULT_ARENA_STRATEGY).strip()
+            or _DEFAULT_ARENA_STRATEGY
+        )
+        params.update(
+            {
+                "EngineConfig.onnxruntime.use_cuda": True,
+                "EngineConfig.onnxruntime.cuda_ep_cfg.arena_extend_strategy": arena_strategy,
+                "EngineConfig.onnxruntime.cuda_ep_cfg.cudnn_conv_algo_search": "HEURISTIC",
+                "EngineConfig.onnxruntime.cuda_ep_cfg.cudnn_conv_use_max_workspace": "0",
+                "EngineConfig.onnxruntime.cuda_ep_cfg.gpu_mem_limit": _DET_MEM_LIMIT_BYTES,
+            }
+        )
+    else:
+        params.update(
+            {
+                "EngineConfig.onnxruntime.use_cuda": False,
+                "EngineConfig.onnxruntime.intra_op_num_threads": cpu_threads,
+                "EngineConfig.onnxruntime.inter_op_num_threads": 1,
+            }
+        )
+
+    engine = RapidOCR(params=params)
+    if use_cuda:
+        # Keep tiny angle classifier on CPU (faster and avoids a 3rd CUDA arena).
+        cls_cfg = OmegaConf.create(OmegaConf.to_container(engine.cfg.Cls, resolve=False))
+        cls_cfg.engine_cfg = OmegaConf.create(
+            {
+                "intra_op_num_threads": cpu_threads,
+                "inter_op_num_threads": 1,
+                "enable_cpu_mem_arena": False,
+                "cpu_ep_cfg": {"arena_extend_strategy": "kSameAsRequested"},
+                "use_cuda": False,
+                "use_dml": False,
+                "use_cann": False,
+                "use_coreml": False,
+            }
+        )
+        cls_cfg.model_root_dir = engine.cfg.Global.model_root_dir
+        engine.text_cls = TextClassifier(cls_cfg)
+
+        # Size Det and Rec arenas separately so combined budget stays well below 6 GB VRAM.
+        engine.cfg.EngineConfig.onnxruntime.cuda_ep_cfg.gpu_mem_limit = _DET_MEM_LIMIT_BYTES
+        engine._load_det_model()
+        engine.cfg.EngineConfig.onnxruntime.cuda_ep_cfg.gpu_mem_limit = _REC_MEM_LIMIT_BYTES
+        engine._load_rec_model()
+
+    # Run one lightweight synthetic warmup image so active EPs are verified.
+    engine(_synthetic_warmup_array())
+    providers, ep_opts = _inspect_sessions(engine)
+    if use_cuda:
+        for stage in ("det", "rec"):
+            stage_provs = providers.get(stage) or []
+            if not stage_provs or stage_provs[0] != "CUDAExecutionProvider":
+                raise RuntimeError(
+                    f"CUDAExecutionProvider inactive for stage '{stage}': {stage_provs}"
+                )
+    return engine, providers, ep_opts, batch_size
+
+
+def _probe_tesserocr() -> bool:
+    try:
+        from tesserocr import PyTessBaseAPI  # noqa: F401
+
+        return (ROOT / "app/tessdata/vie.traineddata").exists()
+    except (ImportError, OSError):
+        return False
+
+
+def _get_rapidocr():
+    global _RAPID_OCR
+    if _RAPID_OCR is not None:
+        return _RAPID_OCR
+    with _LOCK:
+        if _RAPID_OCR is not None:
+            return _RAPID_OCR
+        req = requested_device()
+        _STATE["requested_device"] = req
+        _STATE["tesserocr_available"] = _probe_tesserocr()
+
+        if req == "cpu":
+            built = _build_rapidocr(use_cuda=False)
+            engine, providers, ep_opts = built[0], built[1], built[2]
+            batch_size = built[3] if len(built) > 3 else requested_batch_size()
+            _RAPID_OCR = engine
+            limit = _configure_concurrency("cpu")
+            _STATE.update(
+                {
+                    "ready": True,
+                    "active_device": "cpu",
+                    "batch_size": batch_size,
+                    "concurrency": limit,
+                    "providers": providers,
+                    "cuda_ep_options": ep_opts,
+                    "fallback_reason": None,
+                }
+            )
+            return _RAPID_OCR
+
+        cuda_err: BaseException | None = None
+        try:
+            import onnxruntime as ort
+
+            if "CUDAExecutionProvider" not in ort.get_available_providers():
+                raise RuntimeError("CUDAExecutionProvider is not installed in onnxruntime")
+            built = _build_rapidocr(use_cuda=True)
+            engine, providers, ep_opts = built[0], built[1], built[2]
+            batch_size = built[3] if len(built) > 3 else requested_batch_size()
+            _RAPID_OCR = engine
+            limit = _configure_concurrency("cuda")
+            _STATE.update(
+                {
+                    "ready": True,
+                    "active_device": "cuda",
+                    "batch_size": batch_size,
+                    "concurrency": limit,
+                    "providers": providers,
+                    "cuda_ep_options": ep_opts,
+                    "fallback_reason": None,
+                }
+            )
+            return _RAPID_OCR
+        except (RuntimeError, OSError, ImportError, ValueError) as exc:
+            cuda_err = exc
+
+        if req == "cuda":
+            reason = _sanitize_reason(cuda_err) if cuda_err else "CUDA initialization failed"
+            _STATE.update({"ready": False, "active_device": "error", "fallback_reason": reason})
+            raise RuntimeError(f"DG_OCR_DEVICE=cuda failed: {reason}") from cuda_err
+
+        reason = _sanitize_reason(cuda_err) if cuda_err else "CUDA unavailable"
+        log.warning("RapidOCR CUDA unavailable under auto (%s); using CPU.", reason)
+        built = _build_rapidocr(use_cuda=False)
+        engine, providers, ep_opts = built[0], built[1], built[2]
+        batch_size = built[3] if len(built) > 3 else requested_batch_size()
+        _RAPID_OCR = engine
+        limit = _configure_concurrency("cpu")
+        _STATE.update(
+            {
+                "ready": True,
+                "active_device": "cpu",
+                "batch_size": batch_size,
+                "concurrency": limit,
+                "providers": providers,
+                "cuda_ep_options": ep_opts,
+                "fallback_reason": reason,
+            }
+        )
+        return _RAPID_OCR
+
+
+def warmup_ocr() -> dict[str, object]:
+    """Initialize OCR singleton once and return active runtime status."""
+    _get_rapidocr()
+    return runtime_status()
 
 
 def _extract_lines(reader, image):
@@ -15,62 +400,144 @@ def _extract_lines(reader, image):
     return [s.strip() for s in raw.splitlines() if len(s.strip()) >= 3]
 
 
-def recognize(blob):
+def _get_tess_reader(api_cls, psm):
+    if not getattr(api_cls, "__module__", "").startswith("tesserocr"):
+        return None
+    cache: dict[tuple[int, str], object] = getattr(_THREAD_LOCAL, "tess", {})
+    key = (id(api_cls), str(psm))
+    reader = cache.get(key)
+    if reader is None:
+        reader = api_cls(
+            path=str(ROOT / "app/tessdata"), lang="vie", psm=psm
+        )
+        cache[key] = reader
+        _THREAD_LOCAL.tess = cache
+    return reader
+
+
+def _open_normalized_image(blob: bytes | None, image: Image.Image | None) -> Image.Image:
+    if image is not None:
+        return image
+    if not blob:
+        raise ValueError("Cần ảnh hợp lệ để OCR.")
+    with Image.open(io.BytesIO(blob), formats=["JPEG", "PNG", "WEBP"]) as im:
+        if im.width * im.height > Image.MAX_IMAGE_PIXELS:
+            raise ValueError("Ảnh quá lớn.")
+        return ImageOps.exif_transpose(im).copy()
+
+
+def recognize(blob: bytes | None = None, *, image: Image.Image | None = None):
     """Tier-1 local Vietnamese OCR via tesserocr."""
     try:
         from tesserocr import PSM, PyTessBaseAPI
 
-        with Image.open(io.BytesIO(blob), formats=["JPEG", "PNG", "WEBP"]) as im:
-            if im.width * im.height > Image.MAX_IMAGE_PIXELS:
-                raise ValueError("Ảnh quá lớn.")
-            page = ImageOps.exif_transpose(im).convert("L")
-            page.thumbnail((2200, 2200))
-        with PyTessBaseAPI(
-            path=str(ROOT / "app/tessdata"), lang="vie", psm=PSM.SPARSE_TEXT
-        ) as reader:
-            lines = _extract_lines(reader, page)
+        norm = _open_normalized_image(blob, image)
+        page = norm.convert("L")
+        page.thumbnail((2200, 2200))
+
+        cached = _get_tess_reader(PyTessBaseAPI, PSM.SPARSE_TEXT)
+        if cached is not None:
+            lines = _extract_lines(cached, page)
             if not lines:
-                lines = _extract_lines(reader, ImageOps.autocontrast(page))
+                lines = _extract_lines(cached, ImageOps.autocontrast(page))
+        else:
+            with PyTessBaseAPI(
+                path=str(ROOT / "app/tessdata"), lang="vie", psm=PSM.SPARSE_TEXT
+            ) as reader:
+                lines = _extract_lines(reader, page)
+                if not lines:
+                    lines = _extract_lines(reader, ImageOps.autocontrast(page))
         return "\n".join(lines)[:12000]
     except (RuntimeError, ImportError, OSError):
         return None
 
 
-def _get_rapidocr():
+def _extract_rapidocr_lines(output) -> list[str]:
+    if output is None:
+        return []
+    if hasattr(output, "txts"):
+        txts = getattr(output, "txts", None) or ()
+        return [str(t).strip() for t in txts if len(str(t).strip()) >= 2]
+    if isinstance(output, tuple) and output:
+        rows = output[0] or ()
+        return [
+            str(item[1]).strip()
+            for item in rows
+            if isinstance(item, (list, tuple)) and len(item) >= 2 and len(str(item[1]).strip()) >= 2
+        ]
+    return []
+
+
+def _invoke_rapidocr(engine, arr):
+    if _CUDA_EXECUTOR is not None and _STATE.get("active_device") == "cuda":
+        return _CUDA_EXECUTOR.submit(engine, arr).result()
+    sem = _RAPID_CONCURRENCY
+    if sem is None:
+        return engine(arr)
+    with sem:
+        return engine(arr)
+
+
+def recognize_rapidocr(blob: bytes | None = None, *, image: Image.Image | None = None):
+    """Tier-2 detection + recognition OCR fallback via RapidOCR (GPU/CPU)."""
     global _RAPID_OCR
-    if _RAPID_OCR is None:
-        from rapidocr_onnxruntime import RapidOCR
-
-        _RAPID_OCR = RapidOCR()
-    return _RAPID_OCR
-
-
-def recognize_rapidocr(blob):
-    """Tier-2 detection + recognition OCR fallback via rapidocr-onnxruntime."""
     try:
         import numpy as np
 
-        with Image.open(io.BytesIO(blob), formats=["JPEG", "PNG", "WEBP"]) as im:
-            if im.width * im.height > Image.MAX_IMAGE_PIXELS:
-                raise ValueError("Ảnh quá lớn.")
-            rgb = ImageOps.exif_transpose(im).convert("RGB")
-            rgb.thumbnail((2200, 2200))
-            arr = np.asarray(rgb)
-        result, _ = _get_rapidocr()(arr)
-        if not result:
-            return ""
-        lines = [str(item[1]).strip() for item in result if len(str(item[1]).strip()) >= 2]
-        return "\n".join(lines)[:12000]
-    except (RuntimeError, ImportError, OSError, ValueError):
+        norm = _open_normalized_image(blob, image)
+        rgb = norm.convert("RGB")
+        rgb.thumbnail((2200, 2200))
+        arr = np.asarray(rgb)
+
+        engine = _get_rapidocr()
+        try:
+            output = _invoke_rapidocr(engine, arr)
+        except _INFER_ERRORS as exc:
+            if _STATE.get("active_device") == "cuda" and requested_device() == "auto":
+                reason = _sanitize_reason(exc)
+                log.warning("RapidOCR CUDA inference failed (%s); retrying once on CPU.", reason)
+                with _LOCK:
+                    built = _build_rapidocr(use_cuda=False)
+                    cpu_engine, providers, ep_opts = built[0], built[1], built[2]
+                    batch_size = built[3] if len(built) > 3 else requested_batch_size()
+                    _RAPID_OCR = cpu_engine
+                    limit = _configure_concurrency("cpu")
+                    _STATE.update(
+                        {
+                            "ready": True,
+                            "active_device": "cpu",
+                            "batch_size": batch_size,
+                            "concurrency": limit,
+                            "providers": providers,
+                            "cuda_ep_options": ep_opts,
+                            "fallback_reason": reason,
+                        }
+                    )
+                output = _invoke_rapidocr(cpu_engine, arr)
+            else:
+                raise
+
+        lines = _extract_rapidocr_lines(output)
+        return "\n".join(lines)[:12000] if lines else ""
+    except (*_INFER_ERRORS, ImportError, OSError, ValueError):
+        if requested_device() == "cuda" and _STATE.get("active_device") == "error":
+            raise
+        if requested_device() == "cuda":
+            raise
         return None
 
 
-def recognize_with_fallback(blob, *, require_account=False):
-    """Run Tier-1 tesserocr and fall back to Tier-2 rapidocr when empty or missing STK."""
-    tier1 = recognize(blob)
+def recognize_with_fallback(
+    blob: bytes | None = None,
+    *,
+    image: Image.Image | None = None,
+    require_account: bool = False,
+):
+    """Run Tier-1 tesserocr and fall back to Tier-2 RapidOCR when empty or missing STK."""
+    tier1 = recognize(blob, image=image)
     if tier1 and (not require_account or extract(tier1)):
         return tier1
-    tier2 = recognize_rapidocr(blob)
+    tier2 = recognize_rapidocr(blob, image=image)
     if tier2:
         if tier1 and tier1.strip() and tier1.strip() not in tier2:
             return (tier1.strip() + "\n" + tier2.strip())[:12000]

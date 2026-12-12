@@ -82,20 +82,41 @@ def download_from_mirror() -> Path:
     return snap
 
 
+def _target_device() -> str:
+    """Default E5 embeddings to CPU; allow independent DG_EMBEDDING_DEVICE override."""
+    raw = os.getenv("DG_EMBEDDING_DEVICE", "cpu").strip().lower() or "cpu"
+    if raw == "cpu":
+        return "cpu"
+    try:
+        import torch
+
+        if raw == "cuda":
+            if not torch.cuda.is_available():
+                raise RuntimeError("DG_EMBEDDING_DEVICE=cuda but torch CUDA is unavailable")
+            return "cuda"
+        if raw == "auto":
+            return "cuda" if torch.cuda.is_available() else "cpu"
+    except ImportError:
+        if raw == "cuda":
+            raise
+    return "cpu"
+
+
 def get_model():
     """Lazy-load SentenceTransformer singleton (local cache -> HF Hub -> SHA-256 mirror)."""
     global _MODEL
     if _MODEL is None:
         from sentence_transformers import SentenceTransformer
 
+        device = _target_device()
         try:
-            _MODEL = SentenceTransformer(MODEL_NAME, local_files_only=True)
+            _MODEL = SentenceTransformer(MODEL_NAME, device=device, local_files_only=True)
         except OSError:
             try:
-                _MODEL = SentenceTransformer(MODEL_NAME)
+                _MODEL = SentenceTransformer(MODEL_NAME, device=device)
             except (OSError, httpx.HTTPError):
                 snap = download_from_mirror()
-                _MODEL = SentenceTransformer(str(snap), local_files_only=True)
+                _MODEL = SentenceTransformer(str(snap), device=device, local_files_only=True)
     return _MODEL
 
 
@@ -142,6 +163,8 @@ def semantic_best(
     query_text: str,
     records: list[dict],
     campaign: dict | None = None,
+    *,
+    query_vec: np.ndarray | None = None,
 ) -> tuple[float, dict] | None:
     """Return (score_percent_0_100, doc) for the semantically closest reference document."""
     if not is_enabled():
@@ -160,7 +183,7 @@ def semantic_best(
         return None
 
     try:
-        q_vec = embed_query(query_text)
+        q_vec = query_vec if query_vec is not None else embed_query(query_text)
         if q_vec is None:
             return None
         p_mat = embed_passages(passages)
