@@ -319,7 +319,7 @@ def check(
     response.headers["Cache-Control"] = "no-store"
     started = perf_counter()
     content, ocr_text, pairs, warnings, img_hashes, typed_accounts, ocr_accounts, _ = (
-        read_inputs(text, [image] if image else [], qr_raw_payload, not text.strip())
+        read_inputs(text, [image] if image else [], qr_raw_payload, bool(image))
     )
     db_snapshot = db_store.load_snapshot()
     catalog, all_refs = _merge_catalog_and_refs(references(), db_snapshot)
@@ -381,7 +381,7 @@ def check(
         wl_check = _check_official_whitelists(all_accounts, db_snapshot)
         if wl_check and wl_check["status"] == "MATCH":
             first = wl_check["entries"][0]
-            result["status"] = "MATCH"
+            result["status"] = "REVIEW" if result["warnings"] else "MATCH"
             result["campaign"] = {
                 "id": first["organization_id"],
                 "organization_id": first["organization_id"],

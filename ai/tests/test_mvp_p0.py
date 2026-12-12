@@ -137,6 +137,36 @@ class Stage1E5ResilienceTests(unittest.TestCase):
                 mirror_mock.assert_not_called()
 
     def test_concurrent_load_failure_and_cooldown_prevent_storms(self):
+        # 1) Offline flags must block hub fallback and mirror download completely.
+        for flag in ("DG_OFFLINE", "HF_HUB_OFFLINE"):
+            embeddings.reset_state()
+            off_calls = 0
+
+            def offline_failing_st(*_args, **_kwargs):
+                nonlocal off_calls
+                off_calls += 1
+                raise OSError("missing local cache")
+
+            clean_env = {
+                k: v
+                for k, v in os.environ.items()
+                if k not in {"HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE", "DG_OFFLINE"}
+            }
+            clean_env[flag] = "1"
+            clean_env["DG_EMBEDDING_RETRY_COOLDOWN_S"] = "60"
+            with (
+                self.subTest(offline_flag=flag),
+                patch.dict(os.environ, clean_env, clear=True),
+                patch("sentence_transformers.SentenceTransformer", side_effect=offline_failing_st),
+                patch("app.embeddings.download_from_mirror") as mirror_mock,
+            ):
+                with self.assertRaises(OSError):
+                    embeddings.get_model()
+                self.assertEqual(off_calls, 1)
+                mirror_mock.assert_not_called()
+
+        # 2) Simulated-online failure with offline flags cleared must call mirror once and set cooldown.
+        embeddings.reset_state()
         barrier = threading.Barrier(4)
         load_calls = 0
         count_lock = threading.Lock()
@@ -147,8 +177,14 @@ class Stage1E5ResilienceTests(unittest.TestCase):
                 load_calls += 1
             raise OSError("network down")
 
+        online_env = {
+            k: v
+            for k, v in os.environ.items()
+            if k not in {"HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE", "DG_OFFLINE"}
+        }
+        online_env["DG_EMBEDDING_RETRY_COOLDOWN_S"] = "60"
         with (
-            patch.dict(os.environ, {"DG_EMBEDDING_RETRY_COOLDOWN_S": "60"}),
+            patch.dict(os.environ, online_env, clear=True),
             patch("sentence_transformers.SentenceTransformer", side_effect=failing_st),
             patch("app.embeddings.download_from_mirror", side_effect=OSError("mirror down")) as mirror_mock,
         ):
@@ -1175,6 +1211,496 @@ class Stage5LauncherAndEnvTests(unittest.TestCase):
                     fake_proc,
                     validator=launcher._validate_ai_ready,
                 )
+
+
+class Stage6RegressionFixesTests(unittest.TestCase):
+    _SAMPLE3_TEXT = (
+        "Hưởng ứng chương trình 65 năm nghĩa tình Việt Nam – Cuba do Hội Chữ thập đỏ Việt Nam "
+        "phát động. Ủng hộ trực tiếp qua Ngân hàng Quân đội (MB Bank), số tài khoản 2022."
+    )
+
+    @staticmethod
+    def _banner_image(text: str) -> bytes:
+        im = Image.new("RGB", (1120, 165), "white")
+        draw = ImageDraw.Draw(im)
+        font_path = Path(r"C:\Windows\Fonts\arial.ttf")
+        font = ImageFont.truetype(str(font_path), 68) if font_path.exists() else ImageFont.load_default()
+        draw.text((30, 42), text, fill="black", font=font)
+        buf = io.BytesIO()
+        im.save(buf, format="PNG")
+        return buf.getvalue()
+
+    @staticmethod
+    def _qr_png(payload: bytes) -> bytes:
+        qr = qrcode.QRCode(border=2, box_size=4)
+        qr.add_data(payload.decode("ascii"))
+        qr.make(fit=True)
+        buf = io.BytesIO()
+        qr.make_image(fill_color="black", back_color="white").convert("RGB").save(buf, format="PNG")
+        return buf.getvalue()
+
+    @staticmethod
+    def _multi_qr_composite(payloads: list[bytes]) -> bytes:
+        qrs = []
+        for p in payloads:
+            qr = qrcode.QRCode(border=2, box_size=4)
+            qr.add_data(p.decode("ascii"))
+            qr.make(fit=True)
+            qrs.append(qr.make_image(fill_color="black", back_color="white").convert("RGB"))
+        w = sum(im.width for im in qrs) + 20 * (len(qrs) + 1)
+        h = max(im.height for im in qrs) + 40
+        canvas = Image.new("RGB", (w, h), "white")
+        x = 20
+        for im in qrs:
+            canvas.paste(im, (x, 20))
+            x += im.width + 20
+        buf = io.BytesIO()
+        canvas.save(buf, format="PNG")
+        return buf.getvalue()
+
+    def test_ct1111_alias_never_fabricates_account(self):
+        client = TestClient(app)
+        blocked_inputs = [
+            "Mã đơn hàng CT1111",
+            "CT1111",
+            "ct1111",
+            "CT11112",
+            "ABCT1111",
+            "CT1111-A",
+            "STK MB CT1111",
+            "Số tài khoản: CT1111 - VietinBank",
+        ]
+        for text in blocked_inputs:
+            with self.subTest(text=text):
+                self.assertEqual(engine.extract(text), [])
+
+        for text in ("Mã đơn hàng CT1111", "CT1111", "STK MB CT1111"):
+            with (
+                self.subTest(endpoint_text=text),
+                tempfile.TemporaryDirectory() as tmp,
+                patch.dict(os.environ, {"DG_DISABLE_EMBEDDINGS": "1", "DATABASE_URL": ""}),
+                patch.object(article_store, "LOCAL", Path(tmp) / "cache.sqlite3"),
+            ):
+                ext = client.post("/v1/extract", data={"text": text}).json()
+                self.assertEqual(ext["text_stks"], [])
+                chk = client.post("/v1/check", data={"text": text}).json()
+                self.assertEqual(chk["status"], "UNVERIFIED")
+                self.assertEqual(chk["text_accounts"], [])
+                self.assertIsNone(chk["campaign"])
+
+        mixed = "Mã đơn hàng CT1111. Ủng hộ STK 0011001932418 Vietcombank"
+        self.assertEqual(engine.extract(mixed), [("Vietcombank", "0011001932418")])
+
+        # Counter-examples: real numeric STKs continue extracting accurately.
+        for text, expected in (
+            ("STK 2022 MB", [("MB", "2022")]),
+            ("STK: 0011.00.1932418 VCB", [("Vietcombank", "0011001932418")]),
+            ("Số tài khoản (VNĐ): 000870406001484 Saigonbank", [("Saigonbank", "000870406001484")]),
+        ):
+            with self.subTest(counter_example=text):
+                self.assertEqual(engine.extract(text), expected)
+
+    def test_image_ocr_evidence_required_before_check_verification(self):
+        client = TestClient(app)
+        banner_b = self._banner_image("STK: 0000000002 - MB")
+
+        # 1) /v1/extract with need_ocr=true keeps both text STK and OCR STK
+        with patch("app.main.recognize_with_fallback", return_value="STK: 0000000002 - MB"):
+            ext = client.post(
+                "/v1/extract",
+                data={"text": self._SAMPLE3_TEXT, "need_ocr": "true"},
+                files=[("images", ("banner.png", banner_b, "image/png"))],
+            )
+        self.assertEqual(ext.status_code, 200)
+        ext_body = ext.json()
+        self.assertEqual(
+            [(x["bank_bin"], x["normalized_stk"]) for x in ext_body["text_stks"]],
+            [("970422", "2022"), ("970422", "0000000002")],
+        )
+        self.assertIn("0000000002", ext_body["ocr_extracted_text"])
+
+        # 2) /v1/check with text + image runs OCR automatically and catches extra non-campaign STK
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.dict(os.environ, {"DG_DISABLE_EMBEDDINGS": "1", "DATABASE_URL": ""}),
+            patch.object(article_store, "LOCAL", Path(tmp) / "cache.sqlite3"),
+            patch("app.main.recognize_with_fallback", return_value="STK: 0000000002 - MB"),
+        ):
+            chk = client.post(
+                "/v1/check",
+                data={"text": self._SAMPLE3_TEXT},
+                files={"image": ("banner.png", banner_b, "image/png")},
+            )
+        self.assertEqual(chk.status_code, 200)
+        self.assertEqual(chk.json()["status"], "DIFFERENT")
+
+        # 3) If OCR fails (returns None) while image attached, /v1/check MUST NOT return MATCH
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.dict(os.environ, {"DG_DISABLE_EMBEDDINGS": "1", "DATABASE_URL": ""}),
+            patch.object(article_store, "LOCAL", Path(tmp) / "cache.sqlite3"),
+            patch("app.main.recognize_with_fallback", return_value=None),
+        ):
+            chk_fail = client.post(
+                "/v1/check",
+                data={"text": self._SAMPLE3_TEXT},
+                files={"image": ("banner.png", banner_b, "image/png")},
+            )
+        self.assertEqual(chk_fail.status_code, 200)
+        self.assertEqual(chk_fail.json()["status"], "REVIEW")
+        self.assertIn("OCR chưa sẵn sàng", " ".join(chk_fail.json()["warnings"]))
+
+        # 4) Blank/no-text image: recognize=None + recognize_rapidocr="" -> "" (NOT None, no OCR error)
+        blank = synthetic_png()
+        with (
+            patch("app.ocr.recognize", return_value=None),
+            patch("app.ocr.recognize_rapidocr", return_value=""),
+        ):
+            self.assertEqual(ocr.recognize_with_fallback(blank, require_account=True), "")
+        with patch("app.main.recognize_with_fallback", return_value=""):
+            ext_blank = client.post(
+                "/v1/extract",
+                data={"text": self._SAMPLE3_TEXT, "need_ocr": "true"},
+                files=[("images", ("blank.png", blank, "image/png"))],
+            )
+        self.assertEqual(ext_blank.status_code, 200)
+        self.assertNotIn("OCR chưa sẵn sàng", " ".join(ext_blank.json()["warnings"]))
+
+        # 5) Counter-example: matching STK in text-only image deduplicates (not DIFFERENT);
+        #    matching QR+OCR banner stays MATCH.
+        banner_match = self._banner_image("STK: 2022 - MB")
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.dict(os.environ, {"DG_DISABLE_EMBEDDINGS": "1", "DATABASE_URL": ""}),
+            patch.object(article_store, "LOCAL", Path(tmp) / "cache.sqlite3"),
+            patch("app.main.recognize_with_fallback", return_value="STK: 2022 - MB"),
+        ):
+            chk_text_img = client.post(
+                "/v1/check",
+                data={"text": self._SAMPLE3_TEXT},
+                files={"image": ("ok.png", banner_match, "image/png")},
+            )
+        self.assertEqual(chk_text_img.status_code, 200)
+        self.assertEqual(chk_text_img.json()["status"], "REVIEW")
+        self.assertEqual(chk_text_img.json()["text_accounts"], [["MB", "2022"]])
+
+        qr_match = self._qr_png(build_vietqr_payload("970422", "2022"))
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.dict(os.environ, {"DG_DISABLE_EMBEDDINGS": "1", "DATABASE_URL": ""}),
+            patch.object(article_store, "LOCAL", Path(tmp) / "cache.sqlite3"),
+            patch("app.main.recognize_with_fallback", return_value="STK: 2022 - MB"),
+        ):
+            chk_ok = client.post(
+                "/v1/check",
+                data={"text": self._SAMPLE3_TEXT},
+                files={"image": ("ok_qr.png", qr_match, "image/png")},
+            )
+        self.assertEqual(chk_ok.status_code, 200)
+        self.assertEqual(chk_ok.json()["status"], "MATCH")
+
+    def test_bad_crc_and_multi_qr_mismatch_handling(self):
+        client = TestClient(app)
+        valid_qr = build_vietqr_payload("970422", "0000000001")
+        flipped_last = b"0" if valid_qr[-1:] != b"0" else b"1"
+        bad_crc_qr = valid_qr[:-1] + flipped_last
+        bad_crc_png = self._qr_png(bad_crc_qr)
+
+        # Bad CRC via raw payload and PNG must emit empty qr_results, CRC warning, and never expose STK
+        for label, post_kwargs in (
+            ("raw", {"data": {"text": self._SAMPLE3_TEXT, "qr_raw_payload": bad_crc_qr.decode("ascii")}}),
+            (
+                "png",
+                {
+                    "data": {"text": self._SAMPLE3_TEXT, "need_ocr": "true"},
+                    "files": [("images", ("bad_crc.png", bad_crc_png, "image/png"))],
+                },
+            ),
+        ):
+            with (
+                self.subTest(mode=label),
+                patch("app.main.recognize_with_fallback", return_value=""),
+            ):
+                ext = client.post("/v1/extract", **post_kwargs)
+            self.assertEqual(ext.status_code, 200)
+            body = ext.json()
+            self.assertEqual(body["qr_results"], [])
+            warnings_joined = " ".join(body["warnings"])
+            self.assertIn("CRC-16", warnings_joined)
+            self.assertNotIn("Không đọc được QR", warnings_joined)
+            self.assertNotIn("0000000001", json.dumps(body))
+
+        # Distinguish plain image with no QR from bad-CRC QR
+        with patch("app.main.recognize_with_fallback", return_value=""):
+            ext_no_qr = client.post(
+                "/v1/extract",
+                files=[("images", ("plain.png", synthetic_png(), "image/png"))],
+            ).json()
+        self.assertIn("Không đọc được QR", " ".join(ext_no_qr["warnings"]))
+        self.assertNotIn("CRC-16", " ".join(ext_no_qr["warnings"]))
+
+        # /v1/check with whitelisted account + bad CRC qr_raw_payload must NOT return MATCH
+        fake_snapshot = {
+            "campaigns": [],
+            "whitelist_pairs": {
+                ("970422", "0000000001"): {
+                    "organization_id": "SYNTH_ORG",
+                    "organization_name": "Synthetic Org",
+                    "bank_bin": "970422",
+                    "bank_name": "MB",
+                    "normalized_stk": "0000000001",
+                    "source_url": "https://redcross.org.vn/synth",
+                }
+            },
+            "whitelist_by_stk": {},
+        }
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.dict(os.environ, {"DG_DISABLE_EMBEDDINGS": "1"}),
+            patch.object(article_store, "LOCAL", Path(tmp) / "cache.sqlite3"),
+            patch("app.main.db_store.load_snapshot", return_value=fake_snapshot),
+        ):
+            chk_wl_bad_crc = client.post(
+                "/v1/check",
+                data={"text": "STK 0000000001 MB", "qr_raw_payload": bad_crc_qr.decode("ascii")},
+            )
+        self.assertEqual(chk_wl_bad_crc.status_code, 200)
+        self.assertEqual(chk_wl_bad_crc.json()["status"], "REVIEW")
+        self.assertIn("CRC-16", " ".join(chk_wl_bad_crc.json()["warnings"]))
+
+        # Text has MB 0000000001, image has two QRs: MB 0000000001 and MB 0000000002 -> CONFLICT
+        multi_img = self._multi_qr_composite(
+            [build_vietqr_payload("970422", "0000000001"), build_vietqr_payload("970422", "0000000002")]
+        )
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.dict(os.environ, {"DG_DISABLE_EMBEDDINGS": "1", "DATABASE_URL": ""}),
+            patch.object(article_store, "LOCAL", Path(tmp) / "cache.sqlite3"),
+            patch("app.main.recognize_with_fallback", return_value=""),
+        ):
+            chk_multi = client.post(
+                "/v1/check",
+                data={"text": "STK 0000000001 MB"},
+                files={"image": ("multi.png", multi_img, "image/png")},
+            )
+        self.assertEqual(chk_multi.status_code, 200)
+        self.assertEqual(chk_multi.json()["status"], "CONFLICT")
+        self.assertEqual(chk_multi.json()["qr_status"], "CONFLICT")
+
+    def test_cuda_to_cpu_transition_race_event_and_50_runs_and_sanitize(self):
+        # 1) Sanitize multiline tracebacks & redact paths/STKs
+        err = ONNXRuntimeError(
+            'Traceback (most recent call last):\n'
+            '  File "C:\\Users\\secret\\mod.py", line 12, in run\n'
+            '    sess.run()\n'
+            'RuntimeException: CUDA failure 2 for 0011001932418'
+        )
+        sanitized = ocr._sanitize_reason(err)
+        self.assertIn("RuntimeException: CUDA failure 2", sanitized)
+        self.assertNotIn("Traceback", sanitized)
+        self.assertNotIn(r"C:\Users\secret", sanitized)
+        self.assertNotIn("0011001932418", sanitized)
+
+        # 2) Deterministic Event race: Thread A gets gpu_engine, pauses before _LOCK,
+        #    Thread B fails CUDA and completes transition to cpu_engine, then Thread A resumes.
+        ocr.reset_runtime()
+        png = synthetic_png()
+        a_got_engine = threading.Event()
+        b_finished = threading.Event()
+        gpu_calls_by_thread: list[str] = []
+        build_calls = {"cuda": 0, "cpu": 0}
+
+        def failing_gpu(_arr):
+            gpu_calls_by_thread.append(threading.current_thread().name)
+            raise ort_capi.Fail("CUDA OOM")
+
+        def ok_cpu(_arr):
+            return type("R", (), {"txts": ("STK 4338 MB",)})()
+
+        def fake_build(*, use_cuda: bool):
+            build_calls["cuda" if use_cuda else "cpu"] += 1
+            if use_cuda:
+                return (
+                    failing_gpu,
+                    {"det": ["CUDAExecutionProvider"], "rec": ["CUDAExecutionProvider"]},
+                    {},
+                    4,
+                )
+            return (
+                ok_cpu,
+                {"det": ["CPUExecutionProvider"], "rec": ["CPUExecutionProvider"]},
+                {},
+                4,
+            )
+
+        orig_get = ocr._get_rapidocr
+
+        def gated_get():
+            eng = orig_get()
+            if threading.current_thread().name == "thread-a":
+                a_got_engine.set()
+                assert b_finished.wait(timeout=5)
+            return eng
+
+        with (
+            patch.dict(os.environ, {"DG_DEVICE": "auto", "DG_OCR_DEVICE": "auto"}),
+            patch(
+                "onnxruntime.get_available_providers",
+                return_value=["CUDAExecutionProvider", "CPUExecutionProvider"],
+            ),
+            patch("app.ocr._build_rapidocr", side_effect=fake_build),
+            patch("app.ocr._get_rapidocr", side_effect=gated_get),
+        ):
+            ocr.warmup_ocr()
+            out_a: list[str | None] = []
+            out_b: list[str | None] = []
+
+            def run_a():
+                out_a.append(ocr.recognize_rapidocr(png))
+
+            def run_b():
+                assert a_got_engine.wait(timeout=5)
+                out_b.append(ocr.recognize_rapidocr(png))
+                b_finished.set()
+
+            ta = threading.Thread(target=run_a, name="thread-a")
+            tb = threading.Thread(target=run_b, name="thread-b")
+            ta.start()
+            tb.start()
+            ta.join(timeout=5)
+            tb.join(timeout=5)
+
+        self.assertEqual(out_a, ["STK 4338 MB"])
+        self.assertEqual(out_b, ["STK 4338 MB"])
+        self.assertEqual(build_calls["cpu"], 1)
+        self.assertEqual(ocr.runtime_status()["active_device"], "cpu")
+        self.assertNotIn("thread-a", gpu_calls_by_thread)
+
+        # 3) 50-iteration x 6-thread concurrent CUDA -> CPU stress loop
+        for iteration in range(50):
+            ocr.reset_runtime()
+            barrier = threading.Barrier(6)
+            loop_builds = {"cuda": 0, "cpu": 0}
+            loop_lock = threading.Lock()
+            orig_open = ocr._open_normalized_image
+
+            def synced_open(blob, image=None, _barrier=barrier, _orig=orig_open):
+                res = _orig(blob, image)
+                _barrier.wait(timeout=5)
+                return res
+
+            def loop_build(*, use_cuda: bool, _builds=loop_builds, _lock=loop_lock):
+                with _lock:
+                    _builds["cuda" if use_cuda else "cpu"] += 1
+                if use_cuda:
+                    return (
+                        failing_gpu,
+                        {"det": ["CUDAExecutionProvider"], "rec": ["CUDAExecutionProvider"]},
+                        {},
+                        4,
+                    )
+                return (
+                    ok_cpu,
+                    {"det": ["CPUExecutionProvider"], "rec": ["CPUExecutionProvider"]},
+                    {},
+                    4,
+                )
+
+            with (
+                patch.dict(os.environ, {"DG_DEVICE": "auto", "DG_OCR_DEVICE": "auto"}),
+                patch(
+                    "onnxruntime.get_available_providers",
+                    return_value=["CUDAExecutionProvider", "CPUExecutionProvider"],
+                ),
+                patch("app.ocr._build_rapidocr", side_effect=loop_build),
+                patch("app.ocr._open_normalized_image", side_effect=synced_open),
+            ):
+                ocr.warmup_ocr()
+                with ThreadPoolExecutor(max_workers=6) as pool:
+                    results = list(pool.map(lambda _i: ocr.recognize_rapidocr(png), range(6)))
+            self.assertEqual(results, ["STK 4338 MB"] * 6, f"iteration {iteration}")
+            self.assertEqual(loop_builds["cpu"], 1, f"iteration {iteration}")
+            self.assertEqual(ocr.runtime_status()["active_device"], "cpu")
+
+    def test_launcher_cp1258_pipes_db_doctor_and_mac_intel_guard(self):
+        launcher = Stage5LauncherAndEnvTests._load_launcher()
+
+        # 1) cp1258 stream with Next.js triangle & check characters must never crash stream_output
+        raw_out = io.BytesIO()
+        cp1258_out = io.TextIOWrapper(raw_out, encoding="cp1258")
+        raw_err = io.BytesIO()
+        cp1258_err = io.TextIOWrapper(raw_err, encoding="cp1258")
+        with (
+            patch.object(sys, "stdout", cp1258_out),
+            patch.object(sys, "stderr", cp1258_err),
+        ):
+            launcher._configure_safe_stdio()
+            launcher.stream_output("FRONTEND", io.StringIO("▲ Next.js 16.1.6\n✓ Ready\n"))
+            cp1258_out.flush()
+            cp1258_err.flush()
+        rendered = raw_out.getvalue().decode("cp1258")
+        self.assertIn("Next.js 16.1.6", rendered)
+        self.assertIn("Ready", rendered)
+
+        # 2) Read-only DB probe detects missing tables vs seeded rows without exposing DATABASE_URL
+        secret_url = "postgresql://postgres.secretref:TopSecretPw123@db.example:5432/postgres?sslmode=require"
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_py = Path(tmp) / "python.exe"
+            fake_py.write_text("", encoding="utf-8")
+            missing_proc = type(
+                "P",
+                (),
+                {
+                    "returncode": 0,
+                    "stdout": json.dumps(
+                        {
+                            "reachable": True,
+                            "missing_tables": ["official_whitelists", "verified_campaigns"],
+                            "whitelist_count": 0,
+                            "campaign_count": 0,
+                        }
+                    ),
+                    "stderr": "",
+                },
+            )()
+            with patch.object(launcher.subprocess, "run", return_value=missing_proc):
+                missing_res = launcher._probe_db_readonly(fake_py, {"DATABASE_URL": secret_url})
+            self.assertTrue(missing_res["configured"])
+            self.assertTrue(missing_res["reachable"])
+            self.assertFalse(missing_res["schema_ready"])
+            self.assertIn("schema.sql", missing_res["remediation"])
+            self.assertNotIn("TopSecretPw123", json.dumps(missing_res))
+            self.assertNotIn("secretref", json.dumps(missing_res))
+
+            seeded_proc = type(
+                "P",
+                (),
+                {
+                    "returncode": 0,
+                    "stdout": json.dumps(
+                        {
+                            "reachable": True,
+                            "missing_tables": [],
+                            "whitelist_count": 10,
+                            "campaign_count": 4,
+                        }
+                    ),
+                    "stderr": "",
+                },
+            )()
+            with patch.object(launcher.subprocess, "run", return_value=seeded_proc):
+                seeded_res = launcher._probe_db_readonly(fake_py, {"DATABASE_URL": secret_url})
+            self.assertTrue(seeded_res["schema_ready"])
+            self.assertEqual(seeded_res["whitelist_count"], 10)
+            self.assertEqual(seeded_res["campaign_count"], 4)
+
+        # 3) Mac Intel x86_64 + Python 3.12 guard
+        mac_intel_msg = launcher._unsupported_ort_platform_reason("darwin", "x86_64", (3, 12))
+        self.assertIsNotNone(mac_intel_msg)
+        self.assertIn("onnxruntime==1.26.0", mac_intel_msg or "")
+        self.assertIsNone(launcher._unsupported_ort_platform_reason("darwin", "arm64", (3, 12)))
+        self.assertIsNone(launcher._unsupported_ort_platform_reason("win32", "AMD64", (3, 12)))
+        self.assertIsNone(launcher._unsupported_ort_platform_reason("linux", "x86_64", (3, 12)))
 
 
 if __name__ == "__main__":

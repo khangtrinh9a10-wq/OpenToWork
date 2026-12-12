@@ -41,7 +41,7 @@ Dùng để trích xuất đặc trưng thô (STK từ chữ, tài khoản từ 
   - `text` (`string`, optional, default `""`, max 12.000 chars)
   - `images` (`file[]`, optional, lặp tối đa 3 lần với cùng tên field `images`)
   - `qr_raw_payload` (`string`, optional, default `""`, max 4.096 chars)
-  - `need_ocr` (`boolean`, optional, default `false` — tự động bật khi `text` rỗng)
+  - `need_ocr` (`boolean`, optional, default `false` — tự động bật khi `text` rỗng; luồng xác minh đầy đủ của Backend `POST /api/v1/scans/verify` nên truyền `need_ocr=true` ngay khi có ảnh để đọc đủ STK trong ảnh trước khi kết luận)
 - **Response `200 OK`**:
 ```json
 {
@@ -71,7 +71,7 @@ Dùng để trích xuất đặc trưng thô (STK từ chữ, tài khoản từ 
 - **Lưu ý tích hợp**:
   - Luôn giữ `normalized_stk` dưới dạng **chuỗi (`string`)**, bảo toàn toàn bộ số `0` ở đầu (`"0011001932418"`).
   - Nếu trích từ chữ mà chưa xác định được ngân hàng thì `bank_bin` và `bank_name` là `null`.
-  - `qr_results` chỉ chứa VietQR VND chuyển đến số tài khoản (`53=704`, `58=VN`, `A000000727`, `QRIBFTTA`, CRC-16 hợp lệ). Luôn đọc `warnings` khi `qr_results` rỗng.
+  - `qr_results` chỉ chứa VietQR VND chuyển đến số tài khoản (`53=704`, `58=VN`, `A000000727`, `QRIBFTTA`, CRC-16 hợp lệ). Luôn đọc `warnings`: nếu có cảnh báo `"CRC-16"` (sai/thiếu CRC) thì đánh dấu `QR_CRC_INVALID` và không xác minh an toàn, tách biệt với `"Không đọc được QR"` (ảnh không chứa QR); nếu có cảnh báo `"OCR chưa sẵn sàng"` khi ảnh cần đọc chữ thì xử lý thận trọng (không gắn `VERIFIED_OFFICIAL`).
 
 ### 2.3. `POST /v1/analyze-ai`
 Dùng khi Backend đã xác định ca cần hỗ trợ kiểm tra ngữ cảnh công khai qua Gemini và tìm bài viết liên quan từ nguồn chính thức (`redcross.org.vn`, `quyhyvong.com`).
@@ -329,7 +329,8 @@ ORDER BY id;
 - **Hào (`backend/`, `backend/database/`, `contracts/`, `api-spec.md`)**:
   - Lưu script migration SQL khớp 4 bảng hiện có vào `backend/database/` để cả nhóm theo dõi phiên bản.
   - Đồng bộ chuẩn khóa `(bank_bin, normalized_stk)` dạng chuỗi và schema Section 2–5 vào `contracts/` và `api-spec.md`.
-  - Xác nhận đúng tên field multipart: `/v1/extract` dùng `images` (lặp tối đa 3), `/v1/check` dùng `image` (đơn); che dữ liệu cá nhân (`redacted_text`) trước khi gọi `/v1/analyze-ai`.
+  - Xác nhận đúng tên field multipart: `/v1/extract` dùng `images` (lặp tối đa 3) và đặt `need_ocr=true` khi có ảnh để không bỏ sót STK trong ảnh (tránh chạy OCR lặp ở Pass 2), `/v1/check` dùng `image` (đơn); che dữ liệu cá nhân (`redacted_text`) trước khi gọi `/v1/analyze-ai`.
+  - Xử lý `warnings` từ `/v1/extract`: phân biệt `"CRC-16"` (`QR_CRC_INVALID`) với `"Không đọc được QR"`, không kết luận `VERIFIED_OFFICIAL` khi gặp `"OCR chưa sẵn sàng"` hoặc `"CRC-16"`, và kiểm tra toàn bộ cặp QR còn dư trong `hasQrTextMismatch`.
 - **Huy (`frontend/`)**:
   - Render `normalized_stk` nguyên chuỗi (giữ số `0` đầu), phân biệt chiến dịch `ACTIVE` vs `CLOSED`, tách biệt bằng chứng chữ/OCR và VietQR, hiển thị đầy đủ `warnings`.
 - **Khang (`infra/`, `tests/e2e/`, QA)**:

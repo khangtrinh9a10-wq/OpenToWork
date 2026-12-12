@@ -24,8 +24,10 @@ log = logging.getLogger(__name__)
 _LOCK = threading.RLock()
 _THREAD_LOCAL = threading.local()
 _RAPID_OCR = None
+_RETIRED_ENGINES: list[object] = []
 _RAPID_CONCURRENCY: threading.BoundedSemaphore | None = None
 _CUDA_EXECUTOR: ThreadPoolExecutor | None = None
+_ENGINE_GEN = 0
 _CUDA_PRELOADED = False
 _DLL_HANDLES: list[object] = []
 
@@ -125,10 +127,12 @@ def runtime_status() -> dict[str, object]:
 
 def reset_runtime() -> None:
     """Reset cached OCR singleton state (intended for unit tests)."""
-    global _RAPID_OCR, _RAPID_CONCURRENCY, _CUDA_EXECUTOR
+    global _RAPID_OCR, _RAPID_CONCURRENCY, _CUDA_EXECUTOR, _ENGINE_GEN
     with _LOCK:
         _RAPID_OCR = None
+        _RETIRED_ENGINES.clear()
         _RAPID_CONCURRENCY = None
+        _ENGINE_GEN = 0
         if _CUDA_EXECUTOR is not None:
             _CUDA_EXECUTOR.shutdown(wait=False)
             _CUDA_EXECUTOR = None
@@ -148,8 +152,27 @@ def reset_runtime() -> None:
 
 
 def _sanitize_reason(exc: BaseException) -> str:
-    msg = f"{type(exc).__name__}: {exc}".strip()
-    return msg.splitlines()[0][:220]
+    raw_lines = [line.strip() for line in str(exc).splitlines() if line.strip()]
+    detail = ""
+    if raw_lines:
+        if raw_lines[0].startswith("Traceback (most recent call last):") or len(raw_lines) > 1:
+            for line in reversed(raw_lines):
+                if not line.startswith(("Traceback ", 'File "', "raise ")):
+                    detail = line
+                    break
+        if not detail:
+            detail = raw_lines[0]
+    if not detail and exc.__cause__ is not None:
+        detail = str(exc.__cause__).splitlines()[0].strip()
+
+    detail = re.sub(r"[A-Za-z]:\\[^\s\"']+", "[PATH]", detail)
+    detail = re.sub(r"/(?:Users|home|var|tmp|opt|etc)/[^\s\"']+", "[PATH]", detail)
+    detail = re.sub(r"://[^@\s]+@", "://[REDACTED]@", detail)
+    detail = re.sub(r"\b\d{6,}\b", "[REDACTED_NUM]", detail)
+
+    cls_name = type(exc).__name__
+    msg = detail if detail.startswith(f"{cls_name}:") else f"{cls_name}: {detail}" if detail else cls_name
+    return msg[:220]
 
 
 def preload_cuda_dlls() -> None:
@@ -344,8 +367,13 @@ def _set_rapidocr_state(
     ep_opts: dict[str, dict[str, str]] | None = None,
     fallback_reason: str | None = None,
 ) -> None:
-    global _RAPID_OCR
+    global _RAPID_OCR, _ENGINE_GEN
+    if _RAPID_OCR is not None and _RAPID_OCR is not engine:
+        _RETIRED_ENGINES.append(_RAPID_OCR)
+        if len(_RETIRED_ENGINES) > 16:
+            del _RETIRED_ENGINES[:-16]
     _RAPID_OCR = engine
+    _ENGINE_GEN += 1
     limit = _configure_concurrency(active_device) if ready else 1
     _STATE.update(
         {
@@ -564,10 +592,24 @@ def recognize_rapidocr(blob: bytes | None = None, *, image: Image.Image | None =
         if engine is None:
             return None
         with _LOCK:
-            is_singleton = engine is _RAPID_OCR
-            active_dev = _STATE.get("active_device") if is_singleton else "cpu"
-            exec_pool = _CUDA_EXECUTOR if is_singleton else None
-            sem_obj = _RAPID_CONCURRENCY if is_singleton else None
+            if engine is _RAPID_OCR:
+                active_dev = str(_STATE.get("active_device") or "cpu")
+                exec_pool = _CUDA_EXECUTOR if active_dev == "cuda" else None
+                sem_obj = _RAPID_CONCURRENCY
+                gen = _ENGINE_GEN
+            elif any(engine is retired for retired in _RETIRED_ENGINES):
+                if _RAPID_OCR is None:
+                    return None
+                engine = _RAPID_OCR
+                active_dev = str(_STATE.get("active_device") or "cpu")
+                exec_pool = _CUDA_EXECUTOR if active_dev == "cuda" else None
+                sem_obj = _RAPID_CONCURRENCY
+                gen = _ENGINE_GEN
+            else:
+                active_dev = "cpu"
+                exec_pool = None
+                sem_obj = None
+                gen = _ENGINE_GEN
 
         try:
             output = _invoke_rapidocr(
@@ -580,6 +622,8 @@ def recognize_rapidocr(blob: bytes | None = None, *, image: Image.Image | None =
                     if _STATE.get("active_device") == "cpu" and _RAPID_OCR is not None:
                         cpu_engine = _RAPID_OCR
                         cpu_sem = _RAPID_CONCURRENCY
+                    elif _ENGINE_GEN != gen and _STATE.get("active_device") == "unavailable":
+                        return None
                     else:
                         log.warning(
                             "RapidOCR CUDA inference failed (%s); retrying once on CPU.",
@@ -677,4 +721,4 @@ def recognize_with_fallback(
         return tier1
     if tier1 and tier1.strip():
         return tier1
-    return None if tier2 is None else tier1
+    return None if tier2 is None else ""

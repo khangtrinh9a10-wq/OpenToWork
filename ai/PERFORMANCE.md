@@ -109,7 +109,7 @@ Tất cả cùng 3 ảnh công khai, cùng máy, chế độ nguồn cắm đi�
 | **Concurrency 4 P95 latency** | `25319,70 ms` | `9204,02 ms` | **`8426,31 ms`** | **-66,7% (3,0× nhanh hơn)** |
 | **Peak Dedicated VRAM** | `0 MiB` (CPU) | `0 MiB` | **`946,9 MiB`** (`0,92 GiB`) | Dưới ngưỡng 3 GiB |
 | **Peak RAM RSS (OCR workload)** | — | `575,7 MiB` | `1472,4 MiB` *(+E5 cuối script: `2509,8`)* | — |
-| **STK & QR extracted hashes (3 ảnh thật)** | 4 text STK, 4 QR | **Khớp 100%** (4 text, 4 QR) | **Khớp 100%** (4 text, 4 QR) | Bảo toàn hoàn toàn |
+| **STK & QR extracted hashes (3 ảnh thật)** | 4 text STK *(gồm suy diễn `CT1111` cũ)*, 4 QR | **QR 4/4, OCR số 3/4** *(bỏ suy diễn `CT1111`, 0 STK thừa)* | **QR 4/4, OCR số 3/4** *(0 STK thừa)* | Tách chỉ số QR vs OCR độc lập |
 | **Synthetic Vietnamese RapidOCR CER** | `0,1786` | **`0,0536`** | **`0,0536`** | **Giảm 3,3× lỗi ký tự** |
 
 > **Ghi chú về mục tiêu P95 `< 3000 ms` cho 3 ảnh:** Với cấu hình mặc định tiết kiệm VRAM (`DG_OCR_BATCH_SIZE=4`), P95 `/v1/extract` đạt **`3580,41 ms`** (**giảm `48,4%`** so với Baseline CPU `6944,44 ms`, vượt xa mức mục tiêu giảm tối thiểu 40%). Điểm nghẽn còn lại của `/v1/extract` là **`tier1_tesserocr` chạy CPU tốn `~1,16 s` cho 3 ảnh** trước khi fallback sang RapidOCR; trong khi nếu người dùng chỉ cần tốc độ tối đa trên GPU (đặt `DG_OCR_BATCH_SIZE=8`), riêng RapidOCR GPU cho 3 ảnh chỉ còn **`1692,1 ms`** (ở mức `1381 MiB` VRAM).
@@ -143,7 +143,8 @@ Tất cả cùng 3 ảnh công khai, cùng máy, chế độ nguồn cắm đi�
 |---|---|---|
 | **Windows 11 x64 + RTX 3060 (`auto` / `cuda`)** | **Đã chạy thật** (Python 3.12.10, full stack + 100-req soak + ORT profile + `--doctor`) | Đạt (`946,9 MiB` VRAM, `Det/Rec` trên CUDA, `Cls/E5` trên CPU) |
 | **Windows 11 x64 (`DG_DEVICE=cpu` & clean-clone CPU)** | **Đã chạy thật** (full 30-run benchmark + bản clone sạch ngoài repo) | Đạt (`0 MiB` VRAM, chỉ cài `onnxruntime==1.26.0`, P95 `3726,62 ms`) |
-| **Linux x86_64 / macOS (CPU)** | **Chưa chạy thật trên máy thực** *(mới thiết kế đường dẫn `bin/python`, `chmod +x mvnw`, cache XDG/macOS & `tarfile` path-traversal guard trong `app.py`)* | Cần kiểm thử thực tế khi có máy Linux/macOS |
+| **Linux x86_64 / macOS Apple Silicon (`arm64`, Python 3.12)** | **Chưa chạy thật trên máy thực** *(đã kiểm tra wheel `onnxruntime==1.26.0` qua `pip install --dry-run --only-binary=:all:` cho `manylinux_2_28_x86_64` và `macosx_14_0_arm64`, exit `0`; launcher hỗ trợ `bin/python`, `chmod +x mvnw`, XDG/macOS cache & `tarfile` path-traversal guard)* | Cần kiểm thử thực tế khi có máy Linux / Apple Silicon |
+| **macOS Intel (`x86_64`, Python 3.12)** | **Không có wheel `onnxruntime==1.26.0`** *(đã kiểm tra bằng `pip install --dry-run --only-binary=:all: --platform macosx_14_0_x86_64 --python-version 3.12`: bản mới nhất trên PyPI là `1.23.2`)* | **Chưa hỗ trợ** với pin `requirements.txt` hiện tại; `app.py` báo lỗi điều kiện rõ ràng |
 
 ---
 
@@ -165,7 +166,7 @@ Tất cả cùng 3 ảnh công khai, cùng máy, chế độ nguồn cắm đi�
 
 ## 9. Kết quả Benchmark HTTP Uvicorn thực tế sau tối ưu MVP (`_IMAGE_POOL` + `benchmark_ai.py --transport http`)
 
-Đo lại bằng máy chủ **Uvicorn thực (`ai/run.py` trên cổng ephemeral)**, không chạy ảnh mồi trước request đầu tiên sau `/ready`, lấy mẫu GPU + RAM nền mỗi `200 ms`, và kiểm tra nội dung JSON + độ chính xác trích xuất 4/4 cặp QR–OCR trên `chinhphu_3.jpg`:
+Đo lại bằng máy chủ **Uvicorn thực (`ai/run.py` trên cổng ephemeral)**, không chạy ảnh mồi trước request đầu tiên sau `/ready`, lấy mẫu GPU + RAM nền mỗi `200 ms`, và đối chiếu độc lập 4/4 cặp VietQR giải mã vs 3/4 cặp số OCR trực tiếp trên `chinhphu_3.jpg` (không còn suy diễn alias `CT1111`):
 
 *(Đây là baseline phương pháp HTTP Uvicorn mới, tách riêng khỏi số đo `TestClient` ở các mục 4–5 phía trên.)*
 
@@ -182,7 +183,22 @@ Tất cả cùng 3 ảnh công khai, cùng máy, chế độ nguồn cắm đi�
 | **Peak VRAM (sampler 200 ms / WDDM)** | **`0 MiB`** (`0,0 MiB`) | **`947 MiB`** (`938,9 MiB` Dedicated, `78,0 MiB` Shared) | Giữ phẳng từ req #1 → #100 |
 | **Peak RAM RSS (OCR / +E5 cuối run)** | `261,6 MiB` / `1421,4 MiB` | `1445,6 MiB` / `2580,1 MiB` | — |
 | **ORT Profiling (cô lập)** | — | `Det`: `570/570` CUDA · `Cls`: `6870/6870` CPU · `Rec`: `5430` CUDA / `60` CPU | Xác nhận GPU thực thi |
-| **Chất lượng cặp QR–OCR (`chinhphu_3.jpg`)** | **4/4** khớp cặp `(bank_bin, STK)` | **4/4** khớp cặp `(bank_bin, STK)` | Không còn `CONFLICT` oan |
+| **Chất lượng trích xuất `chinhphu_3.jpg` (tách độc lập)** | **QR 4/4 · OCR số 3/4 · Trùng 3/4** *(1 QR-only `CT1111`, 0 thừa)* | **QR 4/4 · OCR số 3/4 · Trùng 3/4** *(1 QR-only `CT1111`, 0 thừa)* | Không suy diễn `CT1111`, không `CONFLICT` oan |
 | **Cảnh báo oan E5 trên câu không liên quan** | **0/2** (`UNVERIFIED`) | **0/2** (`UNVERIFIED`) | — |
 
-> **Đánh giá trung thực mục tiêu `P95 warm GPU < 3000 ms`:** Song song hóa bước tiền xử lý + Tier-1 `tesserocr` qua `_IMAGE_POOL` đã kéo warm GPU HTTP P50 xuống **`2940,21 ms`** (`-208 ms` so với `3148,67 ms`) và P95 xuống **`3057,53 ms`** (`-523 ms` so với `3580,41 ms`), đồng thời giữ nguyên đỉnh VRAM **`947 MiB` (`< 1 GiB`)** và nâng khớp cặp QR–OCR trên `chinhphu_3.jpg` lên **4/4**. Tuy nhiên **`3057,53 ms` vẫn nhỉnh hơn ngưỡng `3000 ms` khoảng `57,5 ms`** vì 2 ảnh `redcross_1`/`redcross_2` không chứa STK nên vẫn phải chạy tuần tự qua Tier-2 RapidOCR GPU (`batch=4`) để bảo toàn độ nhạy. Bước tối ưu tiếp theo nếu cần ép sâu dưới `3000 ms` là thử `DG_OCR_BATCH_SIZE=8` (đổi thêm ~`430 MiB` VRAM, vẫn dưới trần `3 GiB`) sau khi đo riêng soak 100 request trên cấu hình đó.
+> **Đánh giá trung thực mục tiêu `P95 warm GPU < 3000 ms`:** Song song hóa bước tiền xử lý + Tier-1 `tesserocr` qua `_IMAGE_POOL` đã kéo warm GPU HTTP P50 xuống **`2940,21 ms`** (`-208 ms` so với `3148,67 ms`) và P95 xuống **`3057,53 ms`** (`-523 ms` so với `3580,41 ms`), đồng thời giữ nguyên đỉnh VRAM **`947 MiB` (`< 1 GiB`)**. Tuy nhiên **`3057,53 ms` vẫn nhỉnh hơn ngưỡng `3000 ms` khoảng `57,5 ms`** vì 2 ảnh `redcross_1`/`redcross_2` không chứa STK nên vẫn phải chạy tuần tự qua Tier-2 RapidOCR GPU (`batch=4`) để bảo toàn độ nhạy. Về độ chính xác trên `chinhphu_3.jpg`, sau khi gỡ suy diễn mã văn bản `CT1111`, VietQR giải mã độc lập đạt **4/4**, OCR trích xuất chữ số độc lập đạt **3/4** (`0` số thừa, `0` số thiếu trong các cặp số) và đối chiếu sau xử lý khớp **3/4** không sinh `CONFLICT` oan.
+
+### Đo kiểm tra lại sau vá lỗi P0/P1 (`post_fix_auto`, 3 ảnh HTTP, 3 warmup + 30 lượt + concurrency `4`)
+
+Chạy trực tiếp `ai/scripts/benchmark_ai.py --transport http --device auto --warmup 3 --runs 30 --concurrency 4 --soak-requests 0 --label post_fix_auto` sau khi gỡ `CT1111` và vá race CUDA→CPU:
+
+| Chỉ số (`post_fix_auto`) | Giá trị đo thực tế | Ghi chú |
+|---|---:|---|
+| **Thiết bị OCR trước → sau benchmark** | `cuda` → `cuda` | `fallback_reason = null` suốt 49 lượt HTTP |
+| **Process start → `/ready`** | `4505,75 ms` | Bao gồm lifespan warmup ORT CUDA |
+| **First request sau `/ready` (3 ảnh)** | `3297,05 ms` | Không ảnh mồi |
+| **Warm P50 (IQR), N=30** | `3452,09 ms` (`812,67`) | 0 lỗi / 30 lượt |
+| **Warm Mean ± Std / P95, N=30** | `3480,25 ± 491,66 ms` / `4346,97 ms` | Có tải nền phiên làm việc |
+| **Concurrency `4` (16 reqs)** | `0,323 req/s` · P50 `11546,99 ms` · P95 `14022,65 ms` | **0 lỗi / 16 lượt** |
+| **Peak VRAM / RSS (`_VramSampler` 200 ms)** | `939 MiB` (`938,9` Dedicated, `78,0` Shared) / `2521,8 MiB` | Về **`0 MiB`** sau khi thoát server |
+| **Kiểm định cặp `chinhphu_3.jpg`** | **QR 4/4** (`0` thiếu, `0` thừa) · **OCR số 3/3** (`0` thiếu, `0` thừa) · **Trùng 3/4** | Đúng `UNVERIFIED` / `NO_CAMPAIGN` trên kho cục bộ |

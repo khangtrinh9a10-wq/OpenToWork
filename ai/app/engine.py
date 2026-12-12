@@ -97,7 +97,7 @@ _CONTEXTUAL_BANK_PHRASES = frozenset(
 )
 _ALL_BANK_PATTERN = "|".join(v[1] for v in BANKS.values()) + "|ngoi thuong"
 BANK_RE = re.compile(r"\b(?:" + _ALL_BANK_PATTERN + r")\b")
-NUMBER = re.compile(r"(?<!\w)(?:ct1111|[0-9](?:[. \t-]*[0-9]){3,18})(?!\w)")
+NUMBER = re.compile(r"(?<!\w)[0-9](?:[. \t-]*[0-9]){3,18}(?!\w)")
 LABEL = r"(?:stk|so tk|so tai khoan|tai khoan|tk|so hieu tai khoan)"
 BANK_PREFIX = re.compile(r"\b(?:ngan hang|nh|tmcp)\b[^\n]{0,55}$")
 _SAME_LINE_BANK_CTX = re.compile(r"\b(?:ngan hang|nh|tmcp)\b[^\n]{0,45}$")
@@ -266,11 +266,9 @@ def extract(text):
                 if abs(start - m.start()) <= 160 and BANK_PREFIX.search(context):
                     bank = candidate
                     break
-        if not (labeled or bank or m[0] == "ct1111"):
+        if not (labeled or bank):
             continue
         number = re.sub(r"\D", "", m[0])
-        if m[0] == "ct1111":
-            number, bank = "111602391111", bank or "VietinBank"
         if (bank, number) not in result:
             result.append((bank, number))
     return result

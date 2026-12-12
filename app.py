@@ -41,6 +41,45 @@ CUDA_ORT_SPEC = "onnxruntime-gpu[cuda,cudnn]==1.26.0"
 NODE_LTS_VERSION = "22.14.0"
 
 
+def _configure_safe_stdio() -> None:
+    """Prevent UnicodeEncodeError on legacy Windows codepages (e.g. cp1258) during piped runs."""
+    for stream in (sys.stdout, sys.stderr):
+        reconf = getattr(stream, "reconfigure", None)
+        if callable(reconf):
+            try:
+                reconf(errors="backslashreplace")
+            except (OSError, ValueError):
+                pass
+
+
+def _safe_print(text: str, *, stream=None) -> None:
+    target = sys.stdout if stream is None else stream
+    try:
+        print(text, file=target, flush=True)
+    except UnicodeEncodeError:
+        enc = getattr(target, "encoding", None) or "ascii"
+        safe_text = text.encode(enc, errors="backslashreplace").decode(enc, errors="replace")
+        print(safe_text, file=target, flush=True)
+
+
+def _unsupported_ort_platform_reason(
+    plat: str | None = None,
+    machine: str | None = None,
+    py_ver: tuple[int, int] | None = None,
+) -> str | None:
+    """Return a clear reason when requirements.txt pins an onnxruntime wheel missing for this host."""
+    p = (sys.platform if plat is None else plat).lower()
+    m = (platform.machine() if machine is None else machine).lower()
+    ver = sys.version_info[:2] if py_ver is None else py_ver
+    if p == "darwin" and m in {"x86_64", "i386"} and ver == (3, 12):
+        return (
+            "Unsupported platform for pinned onnxruntime==1.26.0: PyPI provides no macOS Intel "
+            "(macosx_14_0_x86_64, Python 3.12) wheel (latest is 1.23.2). Use Windows x64, Linux "
+            "x86_64, or Apple Silicon (arm64)."
+        )
+    return None
+
+
 def _venv_python(venv_dir: Path | None = None) -> Path:
     base = venv_dir or ROOT_VENV
     return base / "Scripts" / "python.exe" if IS_WIN else base / "bin" / "python"
@@ -507,6 +546,9 @@ def _install_cuda_ort_safely(venv_py: Path, env: dict[str, str]) -> tuple[bool, 
 
 def ensure_ai_python(env: dict[str, str]) -> Path:
     """Strictly ensure ROOT/.venv exists, matches requirements.txt, and resolves CPU/CUDA ORT."""
+    plat_reason = _unsupported_ort_platform_reason()
+    if plat_reason:
+        raise RuntimeError(plat_reason)
     venv_py = _venv_python(ROOT_VENV)
     state_file = ROOT_VENV / ".dg_env_state.json"
     lock_file = ROOT_VENV / ".dg_setup.lock"
@@ -986,7 +1028,7 @@ def stream_output(prefix: str, pipe) -> None:
         for line in iter(pipe.readline, ""):
             text = line.rstrip("\r\n")
             if text:
-                print(f"[{prefix}] {text}", flush=True)
+                _safe_print(f"[{prefix}] {text}")
     finally:
         pipe.close()
 
@@ -1170,14 +1212,152 @@ def run_smoke(run_ai: bool, run_backend: bool, run_frontend: bool) -> None:
         print("[SMOKE] Frontend http://localhost:3000 -> HTTP 200 OK", flush=True)
 
 
+def _probe_db_readonly(venv_py: Path, env: dict[str, str]) -> dict[str, object]:
+    """Perform a read-only schema/seed check on DATABASE_URL without exposing connection secrets."""
+    db_url = (env.get("DATABASE_URL") or "").strip()
+    if not db_url or _is_placeholder(db_url):
+        return {
+            "configured": False,
+            "reachable": None,
+            "schema_ready": None,
+            "missing_tables": [],
+            "whitelist_count": None,
+            "campaign_count": None,
+            "remediation": (
+                "Set DATABASE_URL in root .env for full-stack mode (AI-only mode works without DB)."
+            ),
+            "error": None,
+        }
+    if not venv_py.exists():
+        return {
+            "configured": True,
+            "reachable": None,
+            "schema_ready": False,
+            "missing_tables": [],
+            "whitelist_count": None,
+            "campaign_count": None,
+            "remediation": "Create root .venv first (run `python app.py --only ai --smoke`).",
+            "error": "root .venv missing",
+        }
+    probe_code = """
+import json, os
+import psycopg
+
+required = ("official_whitelists", "verified_campaigns", "reported_clones", "scan_audit_logs")
+url = os.environ.get("DATABASE_URL", "")
+try:
+    with psycopg.connect(
+        url,
+        connect_timeout=3,
+        options="-c default_transaction_read_only=on -c statement_timeout=3000",
+    ) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT " + ", ".join(f"to_regclass('public.{t}') IS NOT NULL" for t in required)
+            )
+            row = cur.fetchone() or (False,) * len(required)
+            missing = [t for t, ok in zip(required, row) if not ok]
+            wl_cnt = None
+            camp_cnt = None
+            if not missing:
+                cur.execute("SELECT COUNT(*) FROM public.official_whitelists WHERE is_active = true")
+                wl_cnt = int(cur.fetchone()[0])
+                cur.execute("SELECT COUNT(*) FROM public.verified_campaigns")
+                camp_cnt = int(cur.fetchone()[0])
+    print(json.dumps({
+        "reachable": True,
+        "missing_tables": missing,
+        "whitelist_count": wl_cnt,
+        "campaign_count": camp_cnt,
+    }))
+except Exception as exc:
+    print(json.dumps({
+        "reachable": False,
+        "missing_tables": [],
+        "whitelist_count": None,
+        "campaign_count": None,
+        "error": type(exc).__name__,
+    }))
+"""
+    probe_env = _base_system_env(env)
+    probe_env["DATABASE_URL"] = db_url
+    try:
+        proc = subprocess.run(
+            [str(venv_py), "-c", probe_code],
+            env=probe_env,
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        if proc.returncode != 0 or not (proc.stdout or "").strip():
+            return {
+                "configured": True,
+                "reachable": False,
+                "schema_ready": False,
+                "missing_tables": [],
+                "whitelist_count": None,
+                "campaign_count": None,
+                "remediation": (
+                    "Ensure PostgreSQL is reachable and psycopg is installed in root .venv."
+                ),
+                "error": f"probe_exit_{proc.returncode}",
+            }
+        data = json.loads(proc.stdout.strip().splitlines()[-1])
+        reachable = bool(data.get("reachable"))
+        missing = list(data.get("missing_tables") or [])
+        wl_cnt = data.get("whitelist_count")
+        camp_cnt = data.get("campaign_count")
+        schema_ready = reachable and not missing
+        remediation = None
+        if not reachable:
+            remediation = (
+                "Check PostgreSQL connectivity/credentials in .env or ask DB admin for a seeded test URL."
+            )
+        elif missing:
+            remediation = (
+                "Missing tables ("
+                + ", ".join(missing)
+                + "). Ask DB admin to apply backend/database/schema.sql then backend/database/seed/seed.sql once on a test DB."
+            )
+        elif (wl_cnt or 0) < 10 or (camp_cnt or 0) < 4:
+            remediation = (
+                "Schema exists but demo seed rows are incomplete (expected >=10 whitelists and >=4 campaigns); "
+                "ask DB admin to run backend/database/seed/seed.sql once on the test DB."
+            )
+        return {
+            "configured": True,
+            "reachable": reachable,
+            "schema_ready": schema_ready,
+            "missing_tables": missing,
+            "whitelist_count": wl_cnt,
+            "campaign_count": camp_cnt,
+            "remediation": remediation,
+            "error": data.get("error"),
+        }
+    except (OSError, subprocess.SubprocessError, json.JSONDecodeError) as exc:
+        return {
+            "configured": True,
+            "reachable": False,
+            "schema_ready": False,
+            "missing_tables": [],
+            "whitelist_count": None,
+            "campaign_count": None,
+            "remediation": "Database read-only check failed; verify test PostgreSQL connection.",
+            "error": type(exc).__name__,
+        }
+
+
 def run_doctor(env: dict[str, str]) -> int:
     """Print non-sensitive environment diagnostics and return non-zero on required failures."""
+    plat_reason = _unsupported_ort_platform_reason()
     venv_py = _venv_python(ROOT_VENV)
     req_dev = _requested_device(env)
     legacy_ai_venv = (AI_DIR / ".venv").exists()
     gpu = _probe_nvidia_gpu() if req_dev != "cpu" else {"present": False, "skipped": True}
     jdk25 = find_jdk25(env, allow_bootstrap=False)
     node_dir = find_node_dir(env, allow_bootstrap=False)
+    db_status = _probe_db_readonly(venv_py, env)
 
     worker_ocr = None
     e5_device = "unknown"
@@ -1211,6 +1391,7 @@ def run_doctor(env: dict[str, str]) -> int:
         worker_ocr and worker_ocr.get("active_device") == "cuda"
     )
     required_checks = {
+        "supported_platform": plat_reason is None,
         "root_venv_exists": venv_py.exists(),
         "pip_check_ok": pip_check_ok is True,
         "venv_imports_and_single_ort": bool(health.get("ok")) and not bool(health.get("both_ort")),
@@ -1222,6 +1403,7 @@ def run_doctor(env: dict[str, str]) -> int:
         "node20_plus_ready": node_dir is not None,
         "database_url_configured": not _is_placeholder(env.get("DATABASE_URL", "")),
         "supabase_db_password_configured": not _is_placeholder(env.get("SUPABASE_DB_PASSWORD", "")),
+        "db_schema_ready": bool(db_status.get("schema_ready")),
     }
     optional_checks = {
         "gemini_api_key_configured": not _is_placeholder(env.get("GEMINI_API_KEY", "")),
@@ -1231,6 +1413,7 @@ def run_doctor(env: dict[str, str]) -> int:
     report = {
         "ok": ok,
         "platform": f"{platform.system()} {platform.release()} ({platform.machine()})",
+        "unsupported_platform_reason": plat_reason,
         "launcher_python": platform.python_version(),
         "root_venv_exists": ROOT_VENV.exists(),
         "worker_interpreter": _relative_worker_path(venv_py),
@@ -1248,6 +1431,7 @@ def run_doctor(env: dict[str, str]) -> int:
         "e5_target_device": e5_device,
         "jdk25_ready": jdk25 is not None,
         "node20_plus_ready": node_dir is not None,
+        "db": db_status,
         "env_keys_configured": {
             "DATABASE_URL": full_stack_checks["database_url_configured"],
             "SUPABASE_DB_PASSWORD": full_stack_checks["supabase_db_password_configured"],
@@ -1259,7 +1443,7 @@ def run_doctor(env: dict[str, str]) -> int:
             "optional": optional_checks,
         },
     }
-    print(json.dumps(report, ensure_ascii=False, indent=2))
+    _safe_print(json.dumps(report, ensure_ascii=False, indent=2))
     return 0 if ok else 1
 
 
@@ -1287,6 +1471,7 @@ def parse_args() -> argparse.Namespace:
 
 
 def main() -> int:
+    _configure_safe_stdio()
     args = parse_args()
     env = load_root_env()
 

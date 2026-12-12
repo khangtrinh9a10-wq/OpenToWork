@@ -970,11 +970,59 @@ class _VramSampler:
         }
 
 
+_EXPECTED_QR_SIGS = frozenset({"46066c28e60e", "4e85fc3a79be", "823fce410aca", "da50492751b1"})
+_EXPECTED_OCR_NUMERIC_SIGS = frozenset({"4e85fc3a79be", "823fce410aca", "da50492751b1"})
+
+
+def _pair_sig(item: dict) -> str:
+    return hashlib.sha256(
+        f"{item.get('bank_bin') or ''}:{item.get('normalized_stk') or ''}".encode()
+    ).hexdigest()[:12]
+
+
+def _evaluate_extract_accuracy(body: dict) -> dict:
+    qr_sigs = {_pair_sig(x) for x in body.get("qr_results") or []}
+    ocr_sigs = {_pair_sig(x) for x in body.get("text_stks") or []}
+    qr_missing = sorted(_EXPECTED_QR_SIGS - qr_sigs)
+    qr_extra = sorted(qr_sigs - _EXPECTED_QR_SIGS)
+    ocr_missing = sorted(_EXPECTED_OCR_NUMERIC_SIGS - ocr_sigs)
+    ocr_extra = sorted(ocr_sigs - _EXPECTED_OCR_NUMERIC_SIGS)
+    overlap = qr_sigs & ocr_sigs
+    return {
+        "image_hash_count": len(body.get("image_hashes") or []),
+        "qr_independent": {
+            "expected": len(_EXPECTED_QR_SIGS),
+            "decoded": len(qr_sigs),
+            "matched": len(_EXPECTED_QR_SIGS & qr_sigs),
+            "missing_count": len(qr_missing),
+            "extra_count": len(qr_extra),
+            "hashes": sorted(qr_sigs),
+        },
+        "ocr_independent": {
+            "expected_numeric": len(_EXPECTED_OCR_NUMERIC_SIGS),
+            "extracted": len(ocr_sigs),
+            "matched": len(_EXPECTED_OCR_NUMERIC_SIGS & ocr_sigs),
+            "missing_count": len(ocr_missing),
+            "extra_count": len(ocr_extra),
+            "hashes": sorted(ocr_sigs),
+        },
+        "reconciliation": {
+            "qr_in_text_matched": len(overlap),
+            "qr_only_count": len(qr_sigs - ocr_sigs),
+            "text_only_extra_count": len(ocr_sigs - qr_sigs),
+        },
+    }
+
+
 def _validate_extract_body(body: dict) -> bool:
-    qr_cnt = len(body.get("qr_results") or [])
-    stk_cnt = len(body.get("text_stks") or [])
-    hash_cnt = len(body.get("image_hashes") or [])
-    return hash_cnt == 3 and qr_cnt >= 3 and stk_cnt >= 3
+    acc = _evaluate_extract_accuracy(body)
+    return (
+        acc["image_hash_count"] == 3
+        and acc["qr_independent"]["missing_count"] == 0
+        and acc["qr_independent"]["extra_count"] == 0
+        and acc["ocr_independent"]["missing_count"] == 0
+        and acc["ocr_independent"]["extra_count"] == 0
+    )
 
 
 def _run_http_benchmark(args: argparse.Namespace) -> int:
@@ -1211,18 +1259,9 @@ def _run_http_benchmark(args: argparse.Namespace) -> int:
     )
     e5_bench = _benchmark_e5() if args.include_e5 else None
 
-    extracted_account_sigs = sorted(
-        hashlib.sha256(
-            f"{x.get('bank_bin') or ''}:{x.get('normalized_stk') or ''}".encode()
-        ).hexdigest()[:12]
-        for x in first_body.get("text_stks", [])
-    )
-    qr_account_sigs = sorted(
-        hashlib.sha256(
-            f"{x.get('bank_bin') or ''}:{x.get('normalized_stk') or ''}".encode()
-        ).hexdigest()[:12]
-        for x in first_body.get("qr_results", [])
-    )
+    acc_eval = _evaluate_extract_accuracy(first_body)
+    ocr_before = ready_body.get("ocr") or {}
+    ocr_after = ready_end.get("ocr") or {}
     report = {
         "label": args.label,
         "transport": "http_uvicorn",
@@ -1260,24 +1299,25 @@ def _run_http_benchmark(args: argparse.Namespace) -> int:
         "vram_sampler_200ms": sampler_peak,
         "quality_checks": {
             "text_stk_count": len(first_body.get("text_stks", [])),
-            "text_stk_hashes": extracted_account_sigs,
+            "text_stk_hashes": acc_eval["ocr_independent"]["hashes"],
             "qr_count": len(first_body.get("qr_results", [])),
-            "qr_hashes": qr_account_sigs,
-            "qr_in_text_matched": sum(
-                1
-                for q in first_body.get("qr_results", [])
-                if any(
-                    t.get("bank_bin") == q.get("bank_bin")
-                    and t.get("normalized_stk") == q.get("normalized_stk")
-                    for t in first_body.get("text_stks", [])
-                )
-            ),
+            "qr_hashes": acc_eval["qr_independent"]["hashes"],
+            "qr_in_text_matched": acc_eval["reconciliation"]["qr_in_text_matched"],
+            "qr_independent": acc_eval["qr_independent"],
+            "ocr_independent": acc_eval["ocr_independent"],
+            "reconciliation": acc_eval["reconciliation"],
             "chinhphu_3_check_status": r_multi_qr.get("status"),
             "chinhphu_3_qr_status": r_multi_qr.get("qr_status"),
             "unrelated_fire_status": r_unrel1.get("status"),
             "unrelated_books_status": r_unrel2.get("status"),
         },
-        "ocr_runtime_status": ready_end.get("ocr"),
+        "device_tracking": {
+            "active_device_before": ocr_before.get("active_device"),
+            "active_device_after": ocr_after.get("active_device"),
+            "fallback_reason_before": ocr_before.get("fallback_reason"),
+            "fallback_reason_after": ocr_after.get("fallback_reason"),
+        },
+        "ocr_runtime_status": ocr_after,
         "ort_profile": ort_profile,
         "e5_benchmark": e5_bench,
     }

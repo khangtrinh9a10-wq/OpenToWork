@@ -16,8 +16,9 @@ Trước khi chạy dự án, máy cần cài đủ 4 công cụ sau:
 | **Git** | Bất kỳ | `git --version` | `winget install Git.Git` |
 
 > **Phạm vi kiểm chứng nền tảng:**
-> - **Windows 11 x64 (`Python 3.12.10`)**: Đã kiểm thử thực tế cả chế độ **GPU NVIDIA (`CUDAExecutionProvider`)** và **CPU (`DG_DEVICE=cpu`, bản clone sạch cô lập)**. Lưu ý `tesserocr==2.13.0` trong `requirements.txt` chỉ được ghim cho Windows Python `3.12`.
-> - **Linux x86_64 / macOS (CPU)**: Launcher đã hỗ trợ `.venv/bin/python`, `chmod +x mvnw`, giải nén link nội bộ Node `bin/npm` an toàn và `npm ci`, nhưng **chưa kiểm thử thực tế trên máy vật lý**; trên nền tảng ngoài Windows Python `3.12`, OCR dùng Tier-2 `RapidOCR`.
+> - **Windows 11 x64 (`Python 3.12.10`)**: **Đã kiểm thử thực tế** cả chế độ **GPU NVIDIA (`CUDAExecutionProvider`)** và **CPU (`DG_DEVICE=cpu`, bản clone sạch cô lập)**. Lưu ý `tesserocr==2.13.0` trong `requirements.txt` chỉ được ghim cho Windows Python `3.12`.
+> - **Linux x86_64 & macOS Apple Silicon (`arm64`, `Python 3.12`)**: Launcher đã hỗ trợ `.venv/bin/python`, `chmod +x mvnw`, giải nén link nội bộ Node `bin/npm` an toàn, `npm ci`, và **đã kiểm tra wheel `onnxruntime==1.26.0` qua `pip install --dry-run` (`manylinux_2_28_x86_64`, `macosx_14_0_arm64`)**, nhưng **chưa chạy thử trên máy vật lý**; OCR dùng Tier-2 `RapidOCR`.
+> - **macOS Intel (`x86_64`, `Python 3.12`)**: **Chưa hỗ trợ** với pin hiện tại — PyPI không có wheel `onnxruntime==1.26.0` cho `macosx_14_0_x86_64` (bản mới nhất trên PyPI là `1.23.2`, đã xác nhận bằng `pip install --dry-run --only-binary=:all:`). Launcher `app.py` sẽ báo rõ điều kiện này thay vì lỗi cài đặt mơ hồ.
 
 ---
 
@@ -66,19 +67,41 @@ python3 app.py
 ### Các tùy chọn dòng lệnh của `app.py`
 
 ```powershell
-python app.py --doctor        # Kiểm tra .venv, thiết bị GPU/CPU, ORT providers, JDK/Node (không in secret)
+python app.py --doctor        # Kiểm tra .venv, GPU/CPU OCR, JDK/Node & kiểm tra DB chỉ đọc (không in secret)
 python app.py --only ai       # Chỉ chạy AI Worker (:8000)
+python app.py --only ai --smoke  # Kiểm tra nhanh riêng AI Worker (không cần PostgreSQL)
 python app.py --no-frontend   # Chỉ chạy AI (:8000) + Backend (:8080)
-python app.py --smoke         # Bật cả 3 dịch vụ, kiểm tra E2E rồi tự tắt sạch tiến trình (chỉ dùng với DB test)
+python app.py --smoke         # Bật cả 3 dịch vụ, kiểm tra E2E rồi tự tắt sạch tiến trình (cần DB test đã nạp bộ seed demo)
 ```
+
+> **Lưu ý khi redirect stdout/stderr trên Windows PowerShell (`cp1258` / codepage cũ):** `app.py` tự cấu hình `errors="backslashreplace"` cho luồng log để không làm sập tiến trình đọc banner Next.js; nếu muốn giữ nguyên ký tự Unicode trong file log, đặt `$env:PYTHONUTF8 = "1"` trong phiên PowerShell trước khi chạy.
 
 ---
 
-## 3. Cấu hình biến môi trường (`.env`)
+## 3. Cấu hình biến môi trường (`.env`) & Cơ sở dữ liệu PostgreSQL
 
 Tệp mẫu được đặt tại [.env.example](.env.example). Sao chép thành `.env` ngay tại **thư mục gốc `OpenToWork/.env`** (đã được [.gitignore](.gitignore) chặn để không lộ lên GitHub).
 
 > **Mẹo chạy nhanh với `app.py`:** Bạn chỉ cần điền **`DATABASE_URL`** (để dùng DB test cho full stack) và tùy chọn **`GEMINI_API_KEY`** (bỏ trống vẫn chạy bình thường Layer 1: VietQR, OCR, đối chiếu DB). Khi chạy qua `app.py`, hàm `load_root_env()` tự tách `DATABASE_URL` (giữ nguyên tham số SSL như `sslmode=require` và thêm `prepareThreshold=0`) thành `SUPABASE_DB_URL`, `SUPABASE_DB_USER`, `SUPABASE_DB_PASSWORD` cho Backend Java (bỏ qua nếu các biến này còn để trống hoặc là placeholder).
+
+### Khởi tạo PostgreSQL cho bản clone sạch (chỉ áp dụng cho DB test)
+
+Backend sử dụng `spring.jpa.hibernate.ddl-auto=validate` nên **không tự tạo bảng**. Chọn đúng một trong hai hướng sau (tuyệt đối **không** tự seed vào DB sản xuất/DB thật):
+
+1. **Dùng chung DB test của nhóm (khuyến nghị cho thành viên mới):**
+   - Nhận `DATABASE_URL` đã được quản lý DB tạo bảng và nạp seed sẵn, dán vào `.env` ở gốc.
+   - **Không** chạy lại `schema.sql` hay `seed.sql`; chạy `python app.py --doctor` để xác nhận `db.schema_ready = true` và `whitelist_count >= 10`, `campaign_count >= 4`.
+2. **Dựng PostgreSQL test trống mới (dành cho người quản lý DB / test cục bộ riêng):**
+   - Người quản lý chạy đúng thứ tự **một lần** trên DB test trống:
+     ```bash
+     psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f backend/database/schema.sql
+     psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f backend/database/seed/seed.sql
+     ```
+   - Kiểm tra nhanh số dòng sau khi nạp (`10` dòng `official_whitelists` đang hoạt động và `4` dòng `verified_campaigns` cho bộ seed demo mà `python app.py --smoke` yêu cầu):
+     ```sql
+     SELECT count(*) AS active_whitelists FROM public.official_whitelists WHERE is_active = true;
+     SELECT count(*) AS campaigns FROM public.verified_campaigns;
+     ```
 
 | Biến môi trường | Bắt buộc? | Giá trị mẫu / Ý nghĩa |
 |---|---|---|
