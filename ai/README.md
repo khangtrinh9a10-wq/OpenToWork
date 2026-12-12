@@ -1,13 +1,13 @@
 # DonateGuard AI Worker (`ai/`)
 
 Dịch vụ Python / FastAPI nội bộ do **Long (AI Engineer)** phụ trách trong hệ thống **DonateGuard VN**.
-Worker tiếp nhận văn bản, ảnh hoặc chuỗi QR từ Backend để trích xuất tài khoản ngân hàng, giải mã VietQR, chạy OCR tiếng Việt cục bộ, so khớp văn bản tham chiếu và tư vấn kiểm tra qua Gemini khi được phép.
+Worker tiếp nhận văn bản, ảnh hoặc chuỗi QR từ Backend để trích xuất tài khoản ngân hàng, giải mã VietQR, chạy OCR tiếng Việt 2 tầng, băm ảnh `pHash`/`dHash`, so khớp Hybrid (`word_pair_v1` + `intfloat/multilingual-e5-small`), tư vấn Gemini và xác minh bài mới trên nguồn HTTPS chính thống.
 
 > Tài liệu liên quan:
 > - Hướng dẫn & cấu trúc toàn repo: [README.md gốc](../README.md)
 > - Quy ước nhóm toàn repo: [AGENTS.md](../AGENTS.md)
 > - Quy ước & danh sách Skills cho AI Engineer: [ai/AGENTS.md](AGENTS.md)
-> - Hợp đồng dữ liệu AI ↔ Backend ↔ Frontend: [CONTRACT.md](../CONTRACT.md)
+> - Hợp đồng dữ liệu AI ↔ Backend ↔ Frontend & Supabase: [CONTRACT.md](../CONTRACT.md)
 
 ---
 
@@ -20,7 +20,7 @@ ai/
 │   ├── engine.py          # Chuẩn hóa tiếng Việt, trích STK, bảng NAPAS BIN, giải mã VietQR (CRC-16/TLV), phân tích đối chiếu
 │   ├── ocr.py             # OCR tiếng Việt 2 tầng: tesserocr (tầng 1) + rapidocr-onnxruntime (tầng 2 fallback)
 │   ├── image_hash.py      # Băm ảnh pHash/dHash và đối chiếu khoảng cách Hamming với verified_campaigns
-│   ├── embeddings.py      # Vector ngữ nghĩa bằng intfloat/multilingual-e5-small
+│   ├── embeddings.py      # Vector ngữ nghĩa bằng intfloat/multilingual-e5-small (hỗ trợ mirror SHA-256 fallback)
 │   ├── similarity.py      # Hybrid similarity: word_pair_v1 + intfloat/multilingual-e5-small
 │   ├── db_store.py        # Đọc Supabase (official_whitelists, verified_campaigns) & tự lưu bài chính thống đã xác minh
 │   ├── assistant.py       # Che dữ liệu nhạy cảm (redact) và gọi Gemini có kiểm soát schema Pydantic
@@ -30,7 +30,10 @@ ai/
 ├── data/
 │   ├── curated/           # Kho mẫu thử nghiệm (campaigns.json, fingerprints.json)
 │   └── inbox/             # Chỉ mục bài báo tham khảo (articles.csv)
-├── tests/                 # Bộ kiểm thử đơn vị & luồng tích hợp
+├── scripts/
+│   └── seed_supabase.py   # Đồng bộ dữ liệu quỹ chính thống từ campaigns.json vào Supabase (idempotent)
+├── tests/                 # Bộ kiểm thử đơn vị & luồng tích hợp (kèm conftest.py chạy từ mọi thư mục)
+├── run.py                 # Entrypoint đa nền tảng (chạy được từ gốc repo lẫn trong ai/)
 ├── AGENTS.md              # Quy ước & danh sách Antigravity Skills cho AI Engineer
 └── README.md              # Tài liệu hướng dẫn chi tiết cho AI Worker
 ```
@@ -39,77 +42,79 @@ ai/
 
 ---
 
-## 2. Cài đặt & chạy nhanh (Windows, Python 3.12 x64)
+## 2. Cài đặt & chạy nhanh trên máy bất kỳ
 
-Mở PowerShell tại `D:\OpenToWork\ai`:
+Từ thư mục gốc repo `OpenToWork/` (Windows PowerShell):
 
 ```powershell
-# 1. Tạo môi trường ảo riêng cho ai/
-py -3.12 -m venv .venv
+# 1. Tạo môi trường ảo và chỉ cần cài requirements.txt ở gốc
+py -3.12 -m venv ai\.venv
+.\ai\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\ai\.venv\Scripts\python.exe -m pip check
 
-# 2. Cài thư viện dùng chung từ thư mục gốc (hoặc ..\requirements.txt cho runtime)
-.\.venv\Scripts\python.exe -m pip install -r ..\requirements-dev.txt
-.\.venv\Scripts\python.exe -m pip check
-
-# 3. (Tùy chọn) Tạo tệp .env ở thư mục gốc từ mẫu nếu chưa có
-if (-not (Test-Path ..\.env)) { Copy-Item ..\.env.example ..\.env }
-# Điền GEMINI_API_KEY vào ..\.env nếu muốn bật use_ai=true (tệp .env đã được .gitignore loại trừ)
+# 2. Chạy AI Worker ngay (hoạt động cả khi chưa có .env)
+.\ai\.venv\Scripts\python.exe ai\run.py
 ```
 
-Khởi chạy server FastAPI tại cổng `8000`:
+Hoặc trên macOS / Linux:
 
-```powershell
-.\.venv\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8000 --no-access-log
+```bash
+python3 -m venv ai/.venv
+ai/.venv/bin/python -m pip install -r requirements.txt
+ai/.venv/bin/python ai/run.py
 ```
 
 Mở Swagger UI để kiểm thử trực quan: **http://127.0.0.1:8000/docs**
 
-> **Lưu ý cho Linux/macOS/Docker**: cần cài đặt thêm thư viện hệ thống Tesseract và Leptonica trước khi cài `tesserocr`.
+### Tùy chọn: Nạp `.env`, pre-cache model E5 & seed Supabase
+- Sao chép `..\.env.example` thành `..\.env` để bật `DATABASE_URL` và `GEMINI_API_KEY`.
+- Pre-cache model `intfloat/multilingual-e5-small`:
+  `.\.venv\Scripts\python.exe -m app.embeddings` (từ `ai/`)
+- Đồng bộ dữ liệu chính thống từ `ai/data/curated/campaigns.json` vào Supabase:
+  `.\.venv\Scripts\python.exe scripts\seed_supabase.py` (từ `ai/`)
 
 ---
 
 ## 3. Kiểm thử & Chất lượng mã nguồn
 
-Từ `D:\OpenToWork\ai`:
+Từ `D:\OpenToWork\ai` (cần cài `..\requirements-dev.txt`):
 
 ```powershell
-# Lint với ruff
-.\.venv\Scripts\python.exe -m ruff check app tests
-
-# Chạy toàn bộ unit test (unittest hoặc pytest)
+.\.venv\Scripts\python.exe -m ruff check app tests scripts run.py
 .\.venv\Scripts\python.exe -m unittest discover -s tests -v
 .\.venv\Scripts\python.exe -m pytest -q
 ```
 
-- Test mặc định sử dụng fixture tổng hợp và mock cho Gemini nên không gọi mạng thật.
+- Test mặc định dùng fixture tổng hợp, mock Gemini/Supabase và chạy hoàn toàn offline.
 - Để chạy thêm ca OCR ảnh chụp thực tế (`test_real_image`), đặt biến môi trường `DG_TEST_IMAGE` trỏ tới ảnh nằm **ngoài repo**.
 
 ---
 
 ## 4. Thử nhanh các API chính bằng PowerShell
 
-Chi tiết đầy đủ về schema, giới hạn, enum và mã lỗi xem tại [CONTRACT.md](../CONTRACT.md).
+Chi tiết đầy đủ về schema, giới hạn, enum, DB Supabase và mã lỗi xem tại [CONTRACT.md](../CONTRACT.md).
 
 ```powershell
 # Health check
 curl.exe -s http://127.0.0.1:8000/health
 
-# Trích xuất STK từ văn bản
+# Trích xuất STK & pHash/dHash từ văn bản/ảnh
 curl.exe -s -F "text=STK 0011.00.1932418 VCB" http://127.0.0.1:8000/v1/extract
 
-# Kiểm tra tích hợp đối chiếu kho mẫu (MATCH)
+# Kiểm tra tích hợp đối chiếu kho mẫu / Supabase (MATCH)
 curl.exe -s -F "text=Quy Hy Vong - Anh sang hoc duong - STK 73007300602 TPBank" http://127.0.0.1:8000/v1/check
 
-# Kiểm tra ca chưa có chiến dịch với Gemini (khi đã đặt GEMINI_API_KEY trong .env ở gốc)
+# Kiểm tra ca mới với Gemini + tự xác minh nguồn chính thống (khi đã đặt GEMINI_API_KEY trong .env ở gốc)
 curl.exe -s -F "text=Chung tay ho tro dong bao mien Trung khac phuc hau qua bao lu." -F "use_ai=true" http://127.0.0.1:8000/v1/check
 ```
 
 ---
 
-## 5. Cấu hình Gemini tùy chọn & Bảo mật
+## 5. Cấu hình tùy chọn & Bảo mật
 
 - Biến môi trường trong `.env` ở gốc (hỗ trợ override cục bộ bằng `ai/.env` nếu cần):
   - `GEMINI_API_KEY`: API key Gemini Developer API (`https://generativelanguage.googleapis.com/v1beta`).
   - `GEMINI_MODEL`: mặc định `gemini-3.1-flash-lite`.
+  - `DATABASE_URL`: chuỗi kết nối Supabase Session Pooler (`sslmode=require`).
 - Chỉ bật `use_ai=true` cho **nội dung công khai được phép chia sẻ**. Bộ lọc `redact()` loại bỏ URL, email, số điện thoại, số CCCD/STK nhưng vẫn có thể sót tên riêng hoặc chi tiết nhạy cảm trong văn xuôi.
-- **Không bao giờ** commit `.env`, khóa API, `.venv/`, `data/articles.sqlite3`, ảnh người dùng hoặc `HANDOFF.md` lên GitHub.
+- **Không bao giờ** commit `.env`, khóa API, mật khẩu DB, `.venv/`, `data/articles.sqlite3`, ảnh người dùng hoặc `HANDOFF.md` lên GitHub.

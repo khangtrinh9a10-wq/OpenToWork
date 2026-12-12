@@ -1,7 +1,9 @@
 import io
 import json
 import os
+import sys
 import unittest
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import numpy as np
@@ -215,3 +217,31 @@ class FullUpgradeTests(unittest.TestCase):
         self.assertEqual(matched, [("MB", "2022")])
         self.assertEqual(np.asarray([1.0]).shape, (1,))
         self.assertTrue(json.dumps(matched))
+
+    def test_ocr_falls_back_to_rapidocr_when_tesserocr_missing(self):
+        png = make_test_png()
+        fake_rapid = MagicMock(
+            return_value=([[[[0, 0], [10, 0], [10, 10], [0, 10]], "STK 0010000000355 Vietcombank", 0.99]], None)
+        )
+        with (
+            patch.dict(sys.modules, {"tesserocr": None}),
+            patch("app.ocr._get_rapidocr", return_value=fake_rapid),
+        ):
+            text = ocr.recognize_with_fallback(png, require_account=True)
+        self.assertEqual(text, "STK 0010000000355 Vietcombank")
+
+    def test_seed_supabase_build_rows_valid(self):
+        from scripts.seed_supabase import build_seed_rows
+
+        curated_path = Path(__file__).resolve().parents[1] / "data" / "curated" / "campaigns.json"
+        curated = json.loads(curated_path.read_text(encoding="utf-8"))
+        campaigns_out, whitelists_out = build_seed_rows(curated)
+        self.assertEqual(len(campaigns_out), 12)
+        self.assertGreaterEqual(len(whitelists_out), 30)
+        for camp in campaigns_out:
+            self.assertIn(camp["status"], {"ACTIVE", "CLOSED"})
+            self.assertTrue(camp["verified_accounts"])
+        stks = {row["normalized_stk"] for row in whitelists_out}
+        self.assertIn("0010000000355", stks)
+        self.assertIn("55102025", stks)
+        self.assertIn("120000058888", stks)

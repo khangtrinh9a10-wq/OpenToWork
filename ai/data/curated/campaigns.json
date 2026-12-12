@@ -267,5 +267,151 @@
       ]
     ],
     "note": "Dữ liệu tham chiếu của kênh chuyển khoản tại Việt Nam."
+  },
+  {
+    "id": "bualoi",
+    "organization_id": "MTTQ_VN",
+    "title": "Cứu trợ đồng bào bị thiệt hại do cơn bão số 10 (Bualoi) · MTTQ Việt Nam",
+    "org": "Ủy ban Trung ương MTTQ Việt Nam",
+    "published": "2025-10-02",
+    "source": "https://mattran.org.vn",
+    "anchors": [
+      [
+        "bão số 10",
+        "bão Bualoi",
+        "bão số 10 Bualoi"
+      ],
+      [
+        "MTTQ",
+        "Mặt trận Tổ quốc",
+        "Ban Vận động cứu trợ Trung ương"
+      ]
+    ],
+    "accounts": [
+      [
+        "VietinBank",
+        "55102025"
+      ],
+      [
+        "BIDV",
+        "8639699999"
+      ],
+      [
+        "Agribank",
+        "1400666102025"
+      ],
+      [
+        "Vietcombank",
+        "8888881010"
+      ]
+    ],
+    "note": "Tài khoản công khai thông tin ủng hộ khắc phục thiệt hại do cơn bão số 10 (Bualoi) của Ban Vận động cứu trợ Trung ương.",
+    "checked": "2026-12-12"
+  },
+  {
+    "id": "poor",
+    "organization_id": "MTTQ_POOR_VN",
+    "title": "Quỹ “Vì người nghèo” Trung ương · MTTQ Việt Nam",
+    "org": "Ủy ban Trung ương MTTQ Việt Nam",
+    "published": "2025-10-17",
+    "source": "https://mattran.org.vn",
+    "anchors": [
+      [
+        "Quỹ Vì người nghèo",
+        "Vì người nghèo Trung ương"
+      ],
+      [
+        "MTTQ",
+        "Mặt trận Tổ quốc",
+        "ủng hộ"
+      ]
+    ],
+    "accounts": [
+      [
+        "VietinBank",
+        "111135888888"
+      ],
+      [
+        "Vietcombank",
+        "9999999999999"
+      ],
+      [
+        "Agribank",
+        "1303999789999"
+      ],
+      [
+        "BIDV",
+        "8631088888"
+      ],
+      [
+        "MB",
+        "2025"
+      ]
+    ],
+    "note": "Các tài khoản VND chính thức tiếp nhận ủng hộ Quỹ Vì người nghèo Trung ương.",
+    "checked": "2026-12-12"
+  },
+  {
+    "id": "nfvc",
+    "organization_id": "NFVC_VN",
+    "title": "Quỹ Bảo trợ trẻ em Việt Nam (NFVC)",
+    "org": "Quỹ Bảo trợ trẻ em Việt Nam",
+    "published": null,
+    "source": "https://nfvc.org.vn",
+    "anchors": [
+      [
+        "Quỹ Bảo trợ trẻ em Việt Nam",
+        "Quỹ Bảo trợ trẻ em"
+      ],
+      [
+        "trẻ em",
+        "ủng hộ",
+        "tài khoản"
+      ]
+    ],
+    "accounts": [
+      [
+        "Vietcombank",
+        "0010000000355"
+      ],
+      [
+        "MB",
+        "1616"
+      ]
+    ],
+    "note": "Tài khoản chính thức tiếp nhận hỗ trợ trẻ em có hoàn cảnh đặc biệt khó khăn (giữ số 0 đầu 0010000000355).",
+    "checked": "2026-12-12"
+  },
+  {
+    "id": "tamlongviet",
+    "organization_id": "VTV_TAM_LONG_VIET",
+    "title": "Quỹ Tấm lòng Việt · Đài Truyền hình Việt Nam (VTV)",
+    "org": "Quỹ Tấm lòng Việt - VTV",
+    "published": null,
+    "source": "https://tamlongviet.vtv.vn",
+    "anchors": [
+      [
+        "Quỹ Tấm lòng Việt",
+        "Tấm lòng Việt"
+      ],
+      [
+        "VTV",
+        "Trái tim cho em",
+        "ủng hộ",
+        "tài khoản"
+      ]
+    ],
+    "accounts": [
+      [
+        "VietinBank",
+        "120000058888"
+      ],
+      [
+        "Vietcombank",
+        "1235667979"
+      ]
+    ],
+    "note": "Tài khoản VND chính thức của Quỹ Tấm lòng Việt - Đài Truyền hình Việt Nam.",
+    "checked": "2026-12-12"
   }
 ]
