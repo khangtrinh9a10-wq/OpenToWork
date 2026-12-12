@@ -55,6 +55,18 @@ public class PolicyEngineService {
             "ban van dong cuu tro", "MTTQ_VN",
             "hoi chu thap do", "REDCROSS_VN",
             "chu thap do viet nam", "REDCROSS_VN");
+    private static final Map<String, String> ORG_KEYWORD_TO_ID = Map.ofEntries(
+            Map.entry("mttq", "MTTQ_VN"),
+            Map.entry("mat tran to quoc", "MTTQ_VN"),
+            Map.entry("ban cuu tro trung uong", "MTTQ_VN"),
+            Map.entry("ban van dong cuu tro", "MTTQ_VN"),
+            Map.entry("hoi chu thap do", "REDCROSS_VN"),
+            Map.entry("chu thap do viet nam", "REDCROSS_VN"),
+            Map.entry("quy hy vong", "HOPE_VN"),
+            Map.entry("hope foundation", "HOPE_VN"),
+            Map.entry("anh sang hoc duong", "HOPE_VN"),
+            Map.entry("unicef", "UNICEF_VN"),
+            Map.entry("saigon children", "SAIGON_CHILDREN"));
     private static final List<String> SOLICITATION_KEYWORDS = List.of(
             "stk", "so tai khoan", "chuyen khoan", "ung ho", "quyen gop", "dong gop", "tai tro", "tiep nhan");
 
@@ -88,7 +100,7 @@ public class PolicyEngineService {
         // Pass 1: Deterministic extraction & matching (0% LLM; always run OCR when images exist)
         ExtractResponse extract = aiWorkerClient.extract(text, qrRawPayload, validImages);
         String workingText = combineText(text, extract.ocrExtractedText());
-        Evaluation eval = evaluateDeterministic(snapshot, extract, workingText, hasUserTypedText, hasImages);
+        Evaluation eval = evaluateDeterministic(snapshot, extract, workingText, text, hasUserTypedText, hasImages);
         if (extract.ocrExtractedText() != null && !extract.ocrExtractedText().isBlank()) {
             eval.flags().add(FlagCode.OCR_FALLBACK_USED);
         }
@@ -170,10 +182,27 @@ public class PolicyEngineService {
             String rawText,
             boolean hasUserTypedText,
             boolean hasImages) {
+        return evaluateDeterministic(
+                snapshot,
+                extract,
+                rawText,
+                hasUserTypedText ? rawText : null,
+                hasUserTypedText,
+                hasImages);
+    }
+
+    Evaluation evaluateDeterministic(
+            CacheSnapshot snapshot,
+            ExtractResponse extract,
+            String rawText,
+            String userTypedText,
+            boolean hasUserTypedText,
+            boolean hasImages) {
         Set<FlagCode> flags = new LinkedHashSet<>();
 
         List<ExtractedAccountDto> qrAccounts = new ArrayList<>();
-        List<ExtractedAccountDto> textAccounts = new ArrayList<>();
+        List<ExtractedAccountDto> typedTextAccounts = new ArrayList<>();
+        List<ExtractedAccountDto> ocrAccounts = new ArrayList<>();
         boolean hasInvalidQrCrc = hasInvalidQrCrcWarning(extract.safeWarnings());
 
         for (QrResultDto qr : extract.safeQrResults()) {
@@ -184,9 +213,11 @@ public class PolicyEngineService {
             }
             String stk = piiRedactionService.normalizeStk(qr.normalizedStk());
             if (!stk.isEmpty()) {
+                String bin = blankToNull(qr.bankBin());
+                boolean verified = snapshot.matchesOfficialAccount(bin, stk);
+                String holder = verified ? snapshot.findVerifiedAccountHolder(bin, stk) : null;
                 qrAccounts.add(new ExtractedAccountDto(
-                        "QR", blankToNull(qr.bankBin()), blankToNull(qr.bankName()),
-                        stk, snapshot.matchesOfficialAccount(blankToNull(qr.bankBin()), stk), qr.crcValid()));
+                        "QR", bin, blankToNull(qr.bankName()), stk, verified, qr.crcValid(), holder));
             }
         }
         if (hasInvalidQrCrc) {
@@ -195,16 +226,42 @@ public class PolicyEngineService {
 
         boolean hasOcrError = hasImages && hasOcrUnavailableWarning(extract.safeWarnings());
 
-        for (TextStkDto txt : extract.safeTextStks()) {
-            String stk = piiRedactionService.normalizeStk(txt.normalizedStk());
-            if (!stk.isEmpty()) {
-                textAccounts.add(new ExtractedAccountDto(
-                        "TEXT", blankToNull(txt.bankBin()), blankToNull(txt.bankName()),
-                        stk, snapshot.matchesOfficialAccount(blankToNull(txt.bankBin()), stk), null));
+        boolean hasExplicitSplit = extract.typedStks() != null || extract.ocrStks() != null;
+        if (hasExplicitSplit) {
+            for (TextStkDto txt : extract.safeTypedStks()) {
+                addTextOrOcrAccount(snapshot, typedTextAccounts, "TEXT", txt);
+            }
+            for (TextStkDto ocrStk : extract.safeOcrStks()) {
+                addTextOrOcrAccount(snapshot, ocrAccounts, "OCR", ocrStk);
+            }
+        } else {
+            String fallbackSource = hasUserTypedText ? "TEXT" : "OCR";
+            List<ExtractedAccountDto> target = hasUserTypedText ? typedTextAccounts : ocrAccounts;
+            for (TextStkDto txt : extract.safeTextStks()) {
+                addTextOrOcrAccount(snapshot, target, fallbackSource, txt);
             }
         }
 
-        List<ExtractedAccountDto> allAccounts = deduplicateAccounts(qrAccounts, textAccounts);
+        List<ExtractedAccountDto> allTextAndOcr = new ArrayList<>(typedTextAccounts.size() + ocrAccounts.size());
+        allTextAndOcr.addAll(typedTextAccounts);
+        allTextAndOcr.addAll(ocrAccounts);
+        List<ExtractedAccountDto> allAccounts = deduplicateAccounts(qrAccounts, allTextAndOcr);
+
+        boolean hasMissingBankBin = allAccounts.stream()
+                .anyMatch(acc -> !CacheSnapshot.isValidBankBin(acc.bankBin()));
+        boolean hasBankBinMismatch = allAccounts.stream()
+                .anyMatch(acc -> CacheSnapshot.isValidBankBin(acc.bankBin())
+                        && !acc.isVerified()
+                        && snapshot.matchesOfficialStkWithDifferentBin(acc.bankBin(), acc.normalizedStk()));
+
+        List<String> extraWarnings = new ArrayList<>();
+        if (hasMissingBankBin) {
+            extraWarnings.add("Thiếu mã ngân hàng cho một hoặc nhiều STK; vui lòng ghi rõ tên ngân hàng để đối chiếu chính xác.");
+        }
+        if (hasBankBinMismatch) {
+            extraWarnings.add("Cùng số tài khoản nhưng khác mã ngân hàng (BIN) với danh mục chính thức. Tạm dừng chuyển tiền để xác minh.");
+        }
+
         List<String> word2Grams = !extract.safeWord2grams().isEmpty()
                 ? extract.safeWord2grams()
                 : MatcherService.extractWord2Grams(
@@ -218,16 +275,21 @@ public class PolicyEngineService {
         List<SuspectAccountDto> suspectAccounts = new ArrayList<>();
         if (match.textMatched() && match.campaign() != null && !allAccounts.isEmpty()) {
             for (ExtractedAccountDto acc : allAccounts) {
+                if (!CacheSnapshot.isValidBankBin(acc.bankBin())) {
+                    // Never escalate to ACCOUNT_SWAP solely because bank BIN was missing in text/OCR
+                    continue;
+                }
                 if (!CacheSnapshot.campaignHasAccount(match.campaign(), acc.bankBin(), acc.normalizedStk())) {
                     suspectAccounts.add(new SuspectAccountDto(acc.bankBin(), acc.bankName(), acc.normalizedStk()));
                 }
             }
             if (!suspectAccounts.isEmpty()) {
                 flags.add(FlagCode.ACCOUNT_SWAP_DETECTED);
-                if (hasQrTextMismatch(snapshot, textAccounts, qrAccounts, hasUserTypedText)) {
+                if (hasQrTextMismatch(snapshot, typedTextAccounts, ocrAccounts, qrAccounts)) {
                     flags.add(FlagCode.QR_TEXT_ACCOUNT_MISMATCH);
                 }
-                List<String> warnings = filterWarnings(extract.safeWarnings(), RiskStatus.HIGH_RISK_ACCOUNT_SWAP);
+                List<String> warnings = mergeWarnings(
+                        filterWarnings(extract.safeWarnings(), RiskStatus.HIGH_RISK_ACCOUNT_SWAP), extraWarnings);
                 return new Evaluation(
                         RiskStatus.HIGH_RISK_ACCOUNT_SWAP, flags, warnings, match, allAccounts, suspectAccounts);
             }
@@ -235,7 +297,7 @@ public class PolicyEngineService {
 
         // 2. HIGH_RISK: QR/Text mismatch OR Org impersonation OR Confirmed scam STK
         boolean highRisk = false;
-        if (hasQrTextMismatch(snapshot, textAccounts, qrAccounts, hasUserTypedText)) {
+        if (hasQrTextMismatch(snapshot, typedTextAccounts, ocrAccounts, qrAccounts)) {
             flags.add(FlagCode.QR_TEXT_ACCOUNT_MISMATCH);
             highRisk = true;
         }
@@ -244,17 +306,41 @@ public class PolicyEngineService {
                 extract.normalizedText() != null && !extract.normalizedText().isBlank()
                         ? extract.normalizedText()
                         : rawText);
-        Set<String> mentionedProtectedOrgIds = findMentionedProtectedOrgIds(normalizedText);
+        String normalizedUserText = hasUserTypedText ? MatcherService.normalizeText(userTypedText) : "";
+        String normalizedOcrText = MatcherService.normalizeText(extract.ocrExtractedText());
+        Set<String> mentionedProtectedOrgIds = findMentionedOrgIds(normalizedText, PROTECTED_ORG_KEYWORD_TO_ID);
         boolean mentionsProtectedOrg = !mentionedProtectedOrgIds.isEmpty();
+        Set<String> mentionedUserOrgIds = findMentionedOrgIds(normalizedUserText, ORG_KEYWORD_TO_ID);
+        Set<String> mentionedOcrOrgIds = findMentionedOrgIds(normalizedOcrText, ORG_KEYWORD_TO_ID);
+        // Evaluate user caption organization claims separately from OCR text so QR posters printing their own
+        // organization name do not mask an explicit mismatch in the post caption.
+        Set<String> solicitedOrgIds = !mentionedUserOrgIds.isEmpty()
+                ? mentionedUserOrgIds
+                : (!hasUserTypedText ? mentionedOcrOrgIds : Set.of());
         boolean hasSolicitation = containsAny(normalizedText, SOLICITATION_KEYWORDS);
-        boolean hasUnwhitelistedAccount = allAccounts.stream()
-                .anyMatch(acc -> !snapshot.matchesOfficialAccount(acc.bankBin(), acc.normalizedStk()));
+        boolean hasCaptionOrPosterSolicitation = !mentionedUserOrgIds.isEmpty()
+                ? containsAny(normalizedUserText, SOLICITATION_KEYWORDS)
+                : hasSolicitation;
+        boolean hasUnwhitelistedAccount = allAccounts.stream().anyMatch(acc ->
+                !snapshot.matchesOfficialAccount(acc.bankBin(), acc.normalizedStk())
+                        && (CacheSnapshot.isValidBankBin(acc.bankBin())
+                                || !snapshot.matchesOfficialStkOnly(acc.normalizedStk())));
         boolean hasVerifiedAccountForMentionedOrg = allAccounts.stream().anyMatch(acc ->
                 snapshot.findOrganizationIds(acc.bankBin(), acc.normalizedStk()).stream()
                         .anyMatch(mentionedProtectedOrgIds::contains));
 
+        boolean hasMentionedOrgMismatch = !solicitedOrgIds.isEmpty()
+                && hasCaptionOrPosterSolicitation
+                && allAccounts.stream().anyMatch(acc -> {
+                    Set<String> accOrgs = snapshot.findOrganizationIds(acc.bankBin(), acc.normalizedStk());
+                    return !accOrgs.isEmpty() && accOrgs.stream().noneMatch(solicitedOrgIds::contains);
+                });
+        if (hasMentionedOrgMismatch) {
+            extraWarnings.add("Tài khoản khớp danh mục của tổ chức khác với tổ chức được nêu trong bài đăng. Hãy đối chiếu kỹ nguồn chính thống trước khi chuyển khoản.");
+        }
+
         if (mentionsProtectedOrg && hasSolicitation && !allAccounts.isEmpty()
-                && hasUnwhitelistedAccount && !hasVerifiedAccountForMentionedOrg) {
+                && hasUnwhitelistedAccount && !hasVerifiedAccountForMentionedOrg && !hasMentionedOrgMismatch) {
             flags.add(FlagCode.ORG_IMPERSONATION);
             highRisk = true;
         }
@@ -265,24 +351,28 @@ public class PolicyEngineService {
         }
 
         if (highRisk) {
-            List<String> warnings = filterWarnings(extract.safeWarnings(), RiskStatus.HIGH_RISK);
+            List<String> warnings = mergeWarnings(
+                    filterWarnings(extract.safeWarnings(), RiskStatus.HIGH_RISK), extraWarnings);
             return new Evaluation(RiskStatus.HIGH_RISK, flags, warnings, match, allAccounts, suspectAccounts);
         }
 
-        // 3. VERIFIED_OFFICIAL: >= 1 account, no bad QR CRC, no OCR failure, and every extracted account verified
-        if (!allAccounts.isEmpty() && !hasInvalidQrCrc && !hasOcrError) {
+        // 3. VERIFIED_OFFICIAL: >= 1 account, all BINs valid, no CRC/OCR/BIN/org mismatch, and all accounts verified
+        if (!allAccounts.isEmpty() && !hasInvalidQrCrc && !hasOcrError
+                && !hasMissingBankBin && !hasBankBinMismatch && !hasMentionedOrgMismatch) {
             boolean allVerified = allAccounts.stream().allMatch(acc ->
                     (match.campaign() != null
                             && CacheSnapshot.campaignHasAccount(match.campaign(), acc.bankBin(), acc.normalizedStk()))
                             || snapshot.matchesOfficialAccount(acc.bankBin(), acc.normalizedStk()));
             if (allVerified) {
-                List<String> warnings = filterWarnings(extract.safeWarnings(), RiskStatus.VERIFIED_OFFICIAL);
+                List<String> warnings = mergeWarnings(
+                        filterWarnings(extract.safeWarnings(), RiskStatus.VERIFIED_OFFICIAL), extraWarnings);
                 return new Evaluation(RiskStatus.VERIFIED_OFFICIAL, flags, warnings, match, allAccounts, List.of());
             }
         }
 
         // 4. SUSPICIOUS: image match only, narrative mention of official org (with no accounts/solicitation),
-        //    community flagged >= 3 IPs, bad QR CRC, or OCR unavailable on attached image
+        //    community flagged >= 3 IPs, bad QR CRC, OCR unavailable on attached image, bank-BIN mismatch,
+        //    or account belongs to a different organization than the one explicitly solicited
         boolean suspicious = false;
         if (match.imageMatched() && !match.textMatched()) {
             flags.add(FlagCode.IMAGE_MATCH_ONLY);
@@ -295,62 +385,91 @@ public class PolicyEngineService {
         if (mentionsProtectedOrg && (allAccounts.isEmpty() || !hasSolicitation)) {
             suspicious = true;
         }
-        if (hasInvalidQrCrc || hasOcrError) {
+        if (hasInvalidQrCrc || hasOcrError || hasBankBinMismatch || hasMentionedOrgMismatch) {
             suspicious = true;
         }
         if (suspicious) {
-            List<String> warnings = filterWarnings(extract.safeWarnings(), RiskStatus.SUSPICIOUS);
+            List<String> warnings = mergeWarnings(
+                    filterWarnings(extract.safeWarnings(), RiskStatus.SUSPICIOUS), extraWarnings);
             return new Evaluation(RiskStatus.SUSPICIOUS, flags, warnings, match, allAccounts, suspectAccounts);
         }
 
         // 5. UNVERIFIED
-        List<String> warnings = filterWarnings(extract.safeWarnings(), RiskStatus.UNVERIFIED);
+        List<String> warnings = mergeWarnings(
+                filterWarnings(extract.safeWarnings(), RiskStatus.UNVERIFIED), extraWarnings);
         return new Evaluation(RiskStatus.UNVERIFIED, flags, warnings, match, allAccounts, suspectAccounts);
+    }
+
+    private void addTextOrOcrAccount(
+            CacheSnapshot snapshot, List<ExtractedAccountDto> target, String source, TextStkDto dto) {
+        String stk = piiRedactionService.normalizeStk(dto.normalizedStk());
+        if (stk.isEmpty()) {
+            return;
+        }
+        String bin = blankToNull(dto.bankBin());
+        boolean verified = snapshot.matchesOfficialAccount(bin, stk);
+        String holder = verified ? snapshot.findVerifiedAccountHolder(bin, stk) : null;
+        target.add(new ExtractedAccountDto(source, bin, blankToNull(dto.bankName()), stk, verified, null, holder));
     }
 
     private boolean hasQrTextMismatch(
             CacheSnapshot snapshot,
-            List<ExtractedAccountDto> textAccounts,
-            List<ExtractedAccountDto> qrAccounts,
-            boolean hasUserTypedText) {
-        if (textAccounts.isEmpty() || qrAccounts.isEmpty()) {
+            List<ExtractedAccountDto> typedTextAccounts,
+            List<ExtractedAccountDto> ocrAccounts,
+            List<ExtractedAccountDto> qrAccounts) {
+        if (qrAccounts.isEmpty()) {
             return false;
         }
-        if (hasUserTypedText) {
-            // Every decoded QR must match or belong to the same official org/campaign as at least one text account
+        if (!typedTextAccounts.isEmpty()) {
+            // Bidirectional check between typed text accounts and decoded QR accounts
             for (ExtractedAccountDto q : qrAccounts) {
-                if (!isAccountCoveredByAny(snapshot, q, textAccounts)) {
+                if (!isAccountCoveredByAny(snapshot, q, typedTextAccounts, true)) {
                     return true;
                 }
             }
-            return false;
-        }
-        // OCR-only (no typed caption): partial OCR missing extra QRs is not a conflict,
-        // but OCR contradicting all QRs or producing an account outside QRs is a conflict.
-        boolean anyOverlap = false;
-        for (ExtractedAccountDto q : qrAccounts) {
-            if (isAccountCoveredByAny(snapshot, q, textAccounts)) {
-                anyOverlap = true;
-                break;
+            for (ExtractedAccountDto t : typedTextAccounts) {
+                if (!isAccountCoveredByAny(snapshot, t, qrAccounts, true)) {
+                    return true;
+                }
             }
         }
-        if (!anyOverlap) {
-            return true;
-        }
-        for (ExtractedAccountDto t : textAccounts) {
-            if (!isAccountCoveredByAny(snapshot, t, qrAccounts)) {
+        if (!ocrAccounts.isEmpty()) {
+            // OCR-only: partial OCR missing extra QRs is not a conflict,
+            // but OCR contradicting all QRs or producing a complete account outside QRs is a conflict.
+            boolean anyOverlap = false;
+            for (ExtractedAccountDto q : qrAccounts) {
+                if (isAccountCoveredByAny(snapshot, q, ocrAccounts, true)) {
+                    anyOverlap = true;
+                    break;
+                }
+            }
+            if (!anyOverlap) {
                 return true;
+            }
+            for (ExtractedAccountDto o : ocrAccounts) {
+                if (CacheSnapshot.isValidBankBin(o.bankBin())
+                        && !isAccountCoveredByAny(snapshot, o, qrAccounts, false)) {
+                    return true;
+                }
             }
         }
         return false;
     }
 
     private static boolean isAccountCoveredByAny(
-            CacheSnapshot snapshot, ExtractedAccountDto target, List<ExtractedAccountDto> candidates) {
+            CacheSnapshot snapshot,
+            ExtractedAccountDto target,
+            List<ExtractedAccountDto> candidates,
+            boolean tolerateMissingBinSameStk) {
         Set<String> targetOrgs = snapshot.findOrganizationIds(target.bankBin(), target.normalizedStk());
         Set<Long> targetCampaigns = snapshot.findCampaignIds(target.bankBin(), target.normalizedStk());
         for (ExtractedAccountDto c : candidates) {
             if (CacheSnapshot.accountEquals(target.bankBin(), target.normalizedStk(), c.bankBin(), c.normalizedStk())) {
+                return true;
+            }
+            if (tolerateMissingBinSameStk
+                    && (!CacheSnapshot.isValidBankBin(target.bankBin()) || !CacheSnapshot.isValidBankBin(c.bankBin()))
+                    && target.normalizedStk().equals(c.normalizedStk())) {
                 return true;
             }
             if (!targetOrgs.isEmpty()) {
@@ -380,7 +499,12 @@ public class PolicyEngineService {
                 .findByNormalizedStkInAndReviewStatus(stks, "CONFIRMED_SCAM");
         for (ExtractedAccountDto acc : accounts) {
             for (ReportedClone r : confirmed) {
-                if (CacheSnapshot.accountEquals(acc.bankBin(), acc.normalizedStk(), r.getBankBin(), r.getNormalizedStk())) {
+                boolean strictMatch = CacheSnapshot.accountEquals(
+                        acc.bankBin(), acc.normalizedStk(), r.getBankBin(), r.getNormalizedStk());
+                boolean missingBinScamMatch = (!CacheSnapshot.isValidBankBin(acc.bankBin())
+                        || !CacheSnapshot.isValidBankBin(r.getBankBin()))
+                        && acc.normalizedStk().equals(r.getNormalizedStk());
+                if (strictMatch || missingBinScamMatch) {
                     return true;
                 }
             }
@@ -607,12 +731,21 @@ public class PolicyEngineService {
         return List.copyOf(out);
     }
 
-    private static Set<String> findMentionedProtectedOrgIds(String normalizedText) {
+    private static List<String> mergeWarnings(List<String> base, List<String> extra) {
+        if (extra == null || extra.isEmpty()) {
+            return base;
+        }
+        Set<String> merged = new LinkedHashSet<>(base);
+        merged.addAll(extra);
+        return List.copyOf(merged);
+    }
+
+    private static Set<String> findMentionedOrgIds(String normalizedText, Map<String, String> keywordMap) {
         if (normalizedText == null || normalizedText.isBlank()) {
             return Set.of();
         }
         Set<String> orgIds = new LinkedHashSet<>();
-        for (Map.Entry<String, String> entry : PROTECTED_ORG_KEYWORD_TO_ID.entrySet()) {
+        for (Map.Entry<String, String> entry : keywordMap.entrySet()) {
             if (normalizedText.contains(entry.getKey())) {
                 orgIds.add(entry.getValue());
             }

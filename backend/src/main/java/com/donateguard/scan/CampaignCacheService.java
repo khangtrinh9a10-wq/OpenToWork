@@ -41,7 +41,7 @@ public class CampaignCacheService {
             Map<String, Double> idf) {
 
         public boolean matchesOfficialAccount(String bankBin, String normalizedStk) {
-            if (normalizedStk == null || normalizedStk.isBlank()) {
+            if (normalizedStk == null || normalizedStk.isBlank() || !isValidBankBin(bankBin)) {
                 return false;
             }
             for (OfficialWhitelist w : whitelists) {
@@ -57,8 +57,61 @@ public class CampaignCacheService {
             return false;
         }
 
+        public boolean matchesOfficialStkOnly(String normalizedStk) {
+            if (normalizedStk == null || normalizedStk.isBlank()) {
+                return false;
+            }
+            for (OfficialWhitelist w : whitelists) {
+                if (normalizedStk.equals(w.getNormalizedStk())) {
+                    return true;
+                }
+            }
+            for (IndexedCampaign ic : campaigns) {
+                if (campaignHasStkOnly(ic.campaign(), normalizedStk)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        public boolean matchesOfficialStkWithDifferentBin(String bankBin, String normalizedStk) {
+            if (!isValidBankBin(bankBin) || normalizedStk == null || normalizedStk.isBlank()) {
+                return false;
+            }
+            return !matchesOfficialAccount(bankBin, normalizedStk) && matchesOfficialStkOnly(normalizedStk);
+        }
+
+        public String findVerifiedAccountHolder(String bankBin, String normalizedStk) {
+            if (!isValidBankBin(bankBin) || normalizedStk == null || normalizedStk.isBlank()) {
+                return null;
+            }
+            for (OfficialWhitelist w : whitelists) {
+                if (accountEquals(bankBin, normalizedStk, w.getBankBin(), w.getNormalizedStk())
+                        && w.getAccountHolder() != null
+                        && !w.getAccountHolder().isBlank()) {
+                    return w.getAccountHolder().trim();
+                }
+            }
+            for (IndexedCampaign ic : campaigns) {
+                VerifiedCampaign c = ic.campaign();
+                if (c != null && c.getVerifiedAccounts() != null) {
+                    for (VerifiedAccountJson acc : c.getVerifiedAccounts()) {
+                        if (accountEquals(bankBin, normalizedStk, acc.bankBin(), acc.normalizedStk())
+                                && acc.accountHolder() != null
+                                && !acc.accountHolder().isBlank()) {
+                            return acc.accountHolder().trim();
+                        }
+                    }
+                }
+            }
+            return null;
+        }
+
         public Set<String> findOrganizationIds(String bankBin, String normalizedStk) {
             Set<String> orgIds = new HashSet<>();
+            if (!isValidBankBin(bankBin) || normalizedStk == null || normalizedStk.isBlank()) {
+                return orgIds;
+            }
             for (OfficialWhitelist w : whitelists) {
                 if (accountEquals(bankBin, normalizedStk, w.getBankBin(), w.getNormalizedStk())) {
                     orgIds.add(w.getOrganizationId());
@@ -69,6 +122,9 @@ public class CampaignCacheService {
 
         public Set<Long> findCampaignIds(String bankBin, String normalizedStk) {
             Set<Long> ids = new HashSet<>();
+            if (!isValidBankBin(bankBin) || normalizedStk == null || normalizedStk.isBlank()) {
+                return ids;
+            }
             for (IndexedCampaign ic : campaigns) {
                 if (campaignHasAccount(ic.campaign(), bankBin, normalizedStk)) {
                     ids.add(ic.campaign().getId());
@@ -78,7 +134,8 @@ public class CampaignCacheService {
         }
 
         public static boolean campaignHasAccount(VerifiedCampaign campaign, String bankBin, String normalizedStk) {
-            if (campaign == null || campaign.getVerifiedAccounts() == null || normalizedStk == null) {
+            if (campaign == null || campaign.getVerifiedAccounts() == null
+                    || normalizedStk == null || !isValidBankBin(bankBin)) {
                 return false;
             }
             for (VerifiedAccountJson acc : campaign.getVerifiedAccounts()) {
@@ -89,13 +146,43 @@ public class CampaignCacheService {
             return false;
         }
 
-        public static boolean accountEquals(String inputBin, String inputStk, String refBin, String refStk) {
-            if (inputStk == null || refStk == null || !inputStk.equals(refStk)) {
+        public static boolean campaignHasStkOnly(VerifiedCampaign campaign, String normalizedStk) {
+            if (campaign == null || campaign.getVerifiedAccounts() == null
+                    || normalizedStk == null || normalizedStk.isBlank()) {
                 return false;
             }
-            // Compare (bank_bin, normalized_stk) as strings; if bank_bin unknown in text, match on STK alone
-            return inputBin == null || inputBin.isBlank() || refBin == null || refBin.isBlank()
-                    || inputBin.equals(refBin);
+            for (VerifiedAccountJson acc : campaign.getVerifiedAccounts()) {
+                if (normalizedStk.equals(acc.normalizedStk())) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        public static boolean isValidBankBin(String bin) {
+            if (bin == null) {
+                return false;
+            }
+            String trimmed = bin.trim();
+            if (trimmed.length() != 6) {
+                return false;
+            }
+            for (int i = 0; i < 6; i++) {
+                if (!Character.isDigit(trimmed.charAt(i))) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        public static boolean accountEquals(String inputBin, String inputStk, String refBin, String refStk) {
+            if (inputStk == null || inputStk.isBlank() || refStk == null || refStk.isBlank()
+                    || !inputStk.equals(refStk)) {
+                return false;
+            }
+            // Strict verification: both BINs must be present, valid 6-digit NAPAS BINs, and equal
+            return isValidBankBin(inputBin) && isValidBankBin(refBin)
+                    && inputBin.trim().equals(refBin.trim());
         }
     }
 

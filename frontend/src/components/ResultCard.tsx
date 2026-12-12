@@ -15,6 +15,7 @@ import {
   FLAG_LABELS,
   cn,
   formatIsoDateVi,
+  normalizeViLabelKey,
   parseStructuredOcr,
 } from "@/lib/utils";
 import { DiffView } from "./DiffView";
@@ -96,6 +97,20 @@ export function ResultCard({
         safeExtractedAccounts
       )
     : null;
+  const verifiedHolders = safeExtractedAccounts
+    .filter((acc) => acc.is_verified && Boolean(acc.account_holder))
+    .map((acc) => acc.account_holder as string);
+  const ocrVsDirectoryNameDiffers = Boolean(
+    structuredOcr &&
+      !structuredOcr.isAmbiguousMultiSource &&
+      structuredOcr.accountName &&
+      verifiedHolders.length > 0 &&
+      !verifiedHolders.some(
+        (h) =>
+          normalizeViLabelKey(h) ===
+          normalizeViLabelKey(structuredOcr.accountName as string)
+      )
+  );
 
   return (
     <section
@@ -227,26 +242,40 @@ export function ResultCard({
                 Thông tin đọc được từ ảnh (OCR)
               </p>
 
-              <dl className="divide-y divide-[#1f1b16]/10 rounded-lg border border-[#1f1b16]/10 bg-[#fdfbf7] text-[13px]">
-                <div className="flex flex-col gap-0.5 px-3.5 py-2.5 sm:flex-row sm:items-center sm:justify-between sm:gap-4">
-                  <dt className="text-[#7b7266]">Ngân hàng / Ví điện tử</dt>
-                  <dd className="font-medium text-[#1f1b16]">
-                    {structuredOcr.provider || "Chưa nhận diện rõ"}
-                  </dd>
-                </div>
-                <div className="flex flex-col gap-0.5 px-3.5 py-2.5 sm:flex-row sm:items-center sm:justify-between sm:gap-4">
-                  <dt className="text-[#7b7266]">Tên tài khoản</dt>
-                  <dd className="font-medium text-[#1f1b16]">
-                    {structuredOcr.accountName || "Chưa nhận diện rõ"}
-                  </dd>
-                </div>
-                <div className="flex flex-col gap-0.5 px-3.5 py-2.5 sm:flex-row sm:items-center sm:justify-between sm:gap-4">
-                  <dt className="text-[#7b7266]">Số tài khoản</dt>
-                  <dd className="break-all font-mono font-medium text-[#1f1b16] tabular-nums">
-                    {structuredOcr.accountNumber || "Chưa nhận diện rõ"}
-                  </dd>
-                </div>
-              </dl>
+              {structuredOcr.isAmbiguousMultiSource ? (
+                <p className="rounded-lg border border-[#1f1b16]/10 bg-[#fdfbf7] px-3.5 py-2.5 text-[13px] text-[#5e554a]">
+                  Phát hiện nhiều tài khoản hoặc nhiều ngân hàng trong nội dung OCR nên không gộp thành một thẻ đơn. Vui lòng xem danh sách bằng chứng bên dưới và văn bản OCR gốc.
+                </p>
+              ) : (
+                <dl className="divide-y divide-[#1f1b16]/10 rounded-lg border border-[#1f1b16]/10 bg-[#fdfbf7] text-[13px]">
+                  <div className="flex flex-col gap-0.5 px-3.5 py-2.5 sm:flex-row sm:items-center sm:justify-between sm:gap-4">
+                    <dt className="text-[#7b7266]">Ngân hàng / Ví điện tử</dt>
+                    <dd className="font-medium text-[#1f1b16]">
+                      {structuredOcr.provider || "Chưa nhận diện rõ"}
+                    </dd>
+                  </div>
+                  <div className="flex flex-col gap-0.5 px-3.5 py-2.5 sm:flex-row sm:items-center sm:justify-between sm:gap-4">
+                    <dt className="text-[#7b7266]">Tên đọc từ ảnh</dt>
+                    <dd className="font-medium text-[#1f1b16]">
+                      {structuredOcr.accountName
+                        ? `Tên đọc từ ảnh · ${structuredOcr.accountName}`
+                        : "Chưa đọc được tên trong ảnh"}
+                    </dd>
+                  </div>
+                  <div className="flex flex-col gap-0.5 px-3.5 py-2.5 sm:flex-row sm:items-center sm:justify-between sm:gap-4">
+                    <dt className="text-[#7b7266]">Số tài khoản (OCR)</dt>
+                    <dd className="break-all font-mono font-medium text-[#1f1b16] tabular-nums">
+                      {structuredOcr.accountNumber || "Chưa đọc được số đầy đủ trong ảnh"}
+                    </dd>
+                  </div>
+                </dl>
+              )}
+
+              {ocrVsDirectoryNameDiffers && (
+                <p className="rounded-lg border border-[#b45309]/25 bg-[#fffbeb] px-3 py-2 text-[12px] text-[#92400e]">
+                  Tên đọc từ ảnh khác với chủ tài khoản trong danh mục — hãy đối chiếu trực tiếp trước khi chuyển tiền.
+                </p>
+              )}
 
               <details className="text-[12px] text-[#7b7266]">
                 <summary className="cursor-pointer hover:text-[#1f1b16]">
@@ -307,6 +336,11 @@ export function ResultCard({
                       </span>
                     ) : null}
                   </p>
+                  {acc.is_verified && acc.account_holder ? (
+                    <p className="mt-1 text-[12px] font-medium text-[#1d4ed8]">
+                      Chủ tài khoản theo danh mục: {acc.account_holder}
+                    </p>
+                  ) : null}
                 </li>
               ))}
             </ul>
@@ -329,11 +363,18 @@ export function ResultCard({
                         {acc.source}
                       </td>
                       <td className="px-3 py-2.5 text-[#1f1b16]">
-                        {acc.bank_name || "Chưa rõ"}
-                        {acc.bank_bin ? (
-                          <span className="ml-1 font-mono text-[11px] text-[#7b7266]">
-                            ({acc.bank_bin})
-                          </span>
+                        <div>
+                          {acc.bank_name || "Chưa rõ"}
+                          {acc.bank_bin ? (
+                            <span className="ml-1 font-mono text-[11px] text-[#7b7266]">
+                              ({acc.bank_bin})
+                            </span>
+                          ) : null}
+                        </div>
+                        {acc.is_verified && acc.account_holder ? (
+                          <div className="mt-0.5 text-[11px] text-[#1d4ed8]">
+                            Chủ tài khoản theo danh mục: {acc.account_holder}
+                          </div>
                         ) : null}
                       </td>
                       <td className="px-3 py-2.5 font-mono font-medium text-[#1f1b16] tabular-nums">

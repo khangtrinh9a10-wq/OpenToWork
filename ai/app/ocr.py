@@ -8,10 +8,12 @@ from __future__ import annotations
 
 import io
 import logging
+import math
 import os
 import re
 import sys
 import threading
+import weakref
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -24,7 +26,7 @@ log = logging.getLogger(__name__)
 _LOCK = threading.RLock()
 _THREAD_LOCAL = threading.local()
 _RAPID_OCR = None
-_RETIRED_ENGINES: list[object] = []
+_RETIRED_ENGINE_REFS: list[weakref.ref[object]] = []
 _RAPID_CONCURRENCY: threading.BoundedSemaphore | None = None
 _CUDA_EXECUTOR: ThreadPoolExecutor | None = None
 _ENGINE_GEN = 0
@@ -130,7 +132,7 @@ def reset_runtime() -> None:
     global _RAPID_OCR, _RAPID_CONCURRENCY, _CUDA_EXECUTOR, _ENGINE_GEN
     with _LOCK:
         _RAPID_OCR = None
-        _RETIRED_ENGINES.clear()
+        _RETIRED_ENGINE_REFS.clear()
         _RAPID_CONCURRENCY = None
         _ENGINE_GEN = 0
         if _CUDA_EXECUTOR is not None:
@@ -369,9 +371,13 @@ def _set_rapidocr_state(
 ) -> None:
     global _RAPID_OCR, _ENGINE_GEN
     if _RAPID_OCR is not None and _RAPID_OCR is not engine:
-        _RETIRED_ENGINES.append(_RAPID_OCR)
-        if len(_RETIRED_ENGINES) > 16:
-            del _RETIRED_ENGINES[:-16]
+        _RETIRED_ENGINE_REFS[:] = [ref for ref in _RETIRED_ENGINE_REFS if ref() is not None]
+        try:
+            _RETIRED_ENGINE_REFS.append(weakref.ref(_RAPID_OCR))
+        except TypeError:
+            pass
+        if len(_RETIRED_ENGINE_REFS) > 16:
+            del _RETIRED_ENGINE_REFS[:-16]
     _RAPID_OCR = engine
     _ENGINE_GEN += 1
     limit = _configure_concurrency(active_device) if ready else 1
@@ -578,6 +584,45 @@ def _invoke_rapidocr(engine, arr, device=None, cuda_executor=None, sem=None):
         return engine(arr)
 
 
+def _is_uniform_blank(arr) -> bool:
+    if arr.size == 0:
+        return True
+    return int(arr.max()) - int(arr.min()) < 8
+
+
+def _prepare_rapidocr_array(arr, *, min_side: int = 736, max_upscaled_long: int = 2048):
+    """Pad extreme-aspect horizontal/vertical strips so RapidOCR Det's min-side resize stays within VRAM."""
+    import numpy as np
+
+    h, w = arr.shape[:2]
+    short_side = min(h, w)
+    long_side = max(h, w)
+    if short_side <= 0 or short_side >= min_side:
+        return arr
+    upscaled_long = long_side * (min_side / float(short_side))
+    if upscaled_long <= max_upscaled_long:
+        return arr
+
+    target_short = min(min_side, math.ceil(long_side * min_side / float(max_upscaled_long)))
+    pad_total = max(0, target_short - short_side)
+    if pad_total == 0:
+        return arr
+
+    # Sample top/bottom border median so padded strips blend seamlessly into the background.
+    border_pixels = np.concatenate([arr[0, :], arr[-1, :]], axis=0)
+    fill_val = np.median(border_pixels, axis=0).astype(arr.dtype)
+    pad_before = pad_total // 2
+    if h < w:
+        canvas = np.empty((h + pad_total, w, arr.shape[2]), dtype=arr.dtype)
+        canvas[:] = fill_val
+        canvas[pad_before : pad_before + h, :, :] = arr
+    else:
+        canvas = np.empty((h, w + pad_total, arr.shape[2]), dtype=arr.dtype)
+        canvas[:] = fill_val
+        canvas[:, pad_before : pad_before + w, :] = arr
+    return canvas
+
+
 def recognize_rapidocr(blob: bytes | None = None, *, image: Image.Image | None = None):
     """Tier-2 detection + recognition OCR fallback via RapidOCR (GPU/CPU)."""
     try:
@@ -587,17 +632,20 @@ def recognize_rapidocr(blob: bytes | None = None, *, image: Image.Image | None =
         rgb = norm.convert("RGB")
         rgb.thumbnail((2200, 2200))
         arr = np.asarray(rgb)
+        arr = _prepare_rapidocr_array(arr)
 
         engine = _get_rapidocr()
         if engine is None:
             return None
+        if _is_uniform_blank(arr) and getattr(type(engine), "__module__", "").startswith("rapidocr"):
+            return ""
         with _LOCK:
             if engine is _RAPID_OCR:
                 active_dev = str(_STATE.get("active_device") or "cpu")
                 exec_pool = _CUDA_EXECUTOR if active_dev == "cuda" else None
                 sem_obj = _RAPID_CONCURRENCY
                 gen = _ENGINE_GEN
-            elif any(engine is retired for retired in _RETIRED_ENGINES):
+            elif any(ref() is engine for ref in _RETIRED_ENGINE_REFS):
                 if _RAPID_OCR is None:
                     return None
                 engine = _RAPID_OCR
@@ -684,6 +732,27 @@ def _ocr_quality(text: str | None) -> tuple[int, int, int, int]:
     return (complete, incomplete, label_hits, garbled)
 
 
+def _ocr_readability_score(text: str | None) -> tuple[int, int, int, int]:
+    """Tie-breaker scoring holder label cleanliness, masked STK presence, STK labels, and VI text."""
+    if not text or not text.strip():
+        return (0, 0, 0, 0)
+    folded = fold(text)
+    clean_holder_hits = len(
+        re.findall(
+            r"(?im)^\s*(?:ten chu tai khoan|ten chu tk|chu tai khoan|chu tk|ten tai khoan|ten tk|nguoi thu huong|nguoi nhan|don vi thu huong)\s*[:：\-]\s*\S+",
+            folded,
+        )
+    )
+    masked_stk_hits = len(
+        re.findall(r"(?:\b\d{2,6}[*xX•]{2,}\d{2,6}\b|[*xX•]{3,}\d{2,6})", text)
+    )
+    clean_stk_label_hits = len(
+        re.findall(r"(?im)\b(?:" + LABEL + r")\b\s*(?:\([^)]*\))?\s*[:：]", folded)
+    )
+    vi_diacritic_words = len(re.findall(r"[^\x00-\x7f]+", text))
+    return (clean_holder_hits, masked_stk_hits, clean_stk_label_hits, vi_diacritic_words)
+
+
 def _needs_tier2(
     tier1: str | None, *, require_account: bool, qr_count: int
 ) -> bool:
@@ -716,7 +785,11 @@ def recognize_with_fallback(
             return tier2
         c1, inc1, _, g1 = _ocr_quality(tier1)
         c2, inc2, _, g2 = _ocr_quality(tier2)
-        if (c2, -inc2, -g2) >= (c1, -inc1, -g1):
+        q1 = (c1, -inc1, -g1)
+        q2 = (c2, -inc2, -g2)
+        if q2 > q1:
+            return tier2
+        if q2 == q1 and _ocr_readability_score(tier2) > _ocr_readability_score(tier1):
             return tier2
         return tier1
     if tier1 and tier1.strip():

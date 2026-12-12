@@ -556,4 +556,271 @@ class PolicyEngineAndMatcherTest {
         assertThat(impersonation.riskStatus()).isEqualTo(RiskStatus.HIGH_RISK);
         assertThat(impersonation.flags()).contains(FlagCode.ORG_IMPERSONATION);
     }
+
+    @Test
+    void rejectsMissingBankBinVerificationWithoutFalseAccountSwap() {
+        // 1) "STK 2022" without bank -> MUST NOT verify (UNVERIFIED, isVerified=false, bankBin=null)
+        OfficialWhitelist hopeVcb = OfficialWhitelist.builder()
+                .id(4L).organizationId("HOPE_VN").organizationName("Quỹ Hy vọng")
+                .bankBin("970436").bankName("Vietcombank").normalizedStk("0011007300602")
+                .accountHolder("QUY HY VONG").sourceUrl("https://quyhyvong.com/ung-ho")
+                .verifiedAt(OffsetDateTime.now(ZoneOffset.UTC)).isActive(true)
+                .build();
+        OfficialWhitelist rcMb = OfficialWhitelist.builder()
+                .id(5L).organizationId("REDCROSS_VN").organizationName("Hội Chữ thập đỏ Việt Nam")
+                .bankBin("970422").bankName("MB Bank").normalizedStk("2022")
+                .accountHolder("HOI CHU THAP DO VIET NAM").sourceUrl("https://redcross.org.vn/cuba")
+                .verifiedAt(OffsetDateTime.now(ZoneOffset.UTC)).isActive(true)
+                .build();
+        when(cacheService.getSnapshot()).thenReturn(
+                CampaignCacheService.buildSnapshot(
+                        List.of(hopeVcb, rcMb),
+                        List.of(VerifiedCampaign.builder()
+                                .id(10L).campaignCode("CAMP_2026_001").title("Yagi")
+                                .normalizedContent(YAGI_TEXT).sourceName("MTTQ")
+                                .sourceUrl("https://mattran.org.vn")
+                                .verifiedAccounts(List.of(
+                                        new VerifiedAccountJson("970436", "Vietcombank", "0011001932418", "MTTQ")))
+                                .verifiedAt(OffsetDateTime.now(ZoneOffset.UTC)).status("ACTIVE")
+                                .build())));
+
+        for (String stk : List.of("2022", "0011007300602")) {
+            when(aiWorkerClient.extract(any(), any(), anyList())).thenReturn(new ExtractResponse(
+                    List.of(),
+                    List.of(new TextStkDto(null, null, stk)),
+                    "stk " + stk,
+                    List.of("stk " + stk),
+                    List.of(),
+                    null,
+                    List.of()));
+
+            ScanVerifyResponse res = policyEngineService.verify("STK " + stk, null, List.of(), false);
+            assertThat(res.riskStatus()).isEqualTo(RiskStatus.UNVERIFIED);
+            assertThat(res.extractedAccounts()).hasSize(1);
+            assertThat(res.extractedAccounts().getFirst().bankBin()).isNull();
+            assertThat(res.extractedAccounts().getFirst().isVerified()).isFalse();
+            assertThat(res.warnings()).anyMatch(w -> w.toLowerCase().contains("ngân hàng"));
+        }
+
+        // 2) Campaign-matching text + missing BIN on campaign's STK -> UNVERIFIED (NEVER VERIFIED_OFFICIAL and NEVER ACCOUNT_SWAP)
+        when(aiWorkerClient.extract(any(), any(), anyList())).thenReturn(new ExtractResponse(
+                List.of(),
+                List.of(new TextStkDto(null, null, "0011001932418")),
+                YAGI_TEXT,
+                MatcherService.extractWord2Grams(YAGI_TEXT),
+                List.of(),
+                null,
+                List.of()));
+        ScanVerifyResponse yagiMissingBin = policyEngineService.verify(
+                YAGI_TEXT + " STK 0011001932418", null, List.of(), false);
+        assertThat(yagiMissingBin.riskStatus()).isEqualTo(RiskStatus.UNVERIFIED);
+        assertThat(yagiMissingBin.flags()).doesNotContain(FlagCode.ACCOUNT_SWAP_DETECTED);
+        assertThat(yagiMissingBin.extractedAccounts().getFirst().isVerified()).isFalse();
+
+        // 3) Same STK with WRONG BIN -> SUSPICIOUS + bank mismatch warning
+        when(aiWorkerClient.extract(any(), any(), anyList())).thenReturn(new ExtractResponse(
+                List.of(),
+                List.of(new TextStkDto("970422", "MB", "0011007300602")),
+                "stk 0011007300602 mb",
+                List.of("stk 0011007300602"),
+                List.of(),
+                null,
+                List.of()));
+        ScanVerifyResponse wrongBin = policyEngineService.verify("STK 0011007300602 MB", null, List.of(), false);
+        assertThat(wrongBin.riskStatus()).isEqualTo(RiskStatus.SUSPICIOUS);
+        assertThat(wrongBin.extractedAccounts().getFirst().isVerified()).isFalse();
+        assertThat(wrongBin.warnings()).anyMatch(w -> w.toLowerCase().contains("khác mã ngân hàng"));
+
+        // 4) Valid QR + text missing BIN on same STK -> QR verified, TEXT unverified, NEVER copies BIN into text/OCR, NOT VERIFIED_OFFICIAL
+        when(aiWorkerClient.extract(any(), any(), anyList())).thenReturn(new ExtractResponse(
+                List.of(new QrResultDto("qr", true, "970422", "MB", "2022", "QRIBFTTA", null)),
+                List.of(new TextStkDto(null, null, "2022")),
+                "stk 2022",
+                List.of("stk 2022"),
+                List.of(),
+                null,
+                List.of()));
+        ScanVerifyResponse qrWithMissingTextBin = policyEngineService.verify("STK 2022", null, List.of(), false);
+        assertThat(qrWithMissingTextBin.riskStatus()).isEqualTo(RiskStatus.UNVERIFIED);
+        assertThat(qrWithMissingTextBin.flags()).doesNotContain(FlagCode.QR_TEXT_ACCOUNT_MISMATCH);
+        assertThat(qrWithMissingTextBin.extractedAccounts().stream()
+                .filter(a -> "QR".equals(a.source())).findFirst().orElseThrow().isVerified()).isTrue();
+        var txtRow = qrWithMissingTextBin.extractedAccounts().stream()
+                .filter(a -> "TEXT".equals(a.source())).findFirst().orElseThrow();
+        assertThat(txtRow.bankBin()).isNull();
+        assertThat(txtRow.isVerified()).isFalse();
+    }
+
+    @Test
+    void detectsWrongMentionedOrganizationAndBidirectionalQrTextMismatch() {
+        OfficialWhitelist mttqVcb = OfficialWhitelist.builder()
+                .id(1L).organizationId("MTTQ_VN").organizationName("Ủy ban Trung ương MTTQ Việt Nam")
+                .bankBin("970436").bankName("Vietcombank").normalizedStk("0011001932418")
+                .accountHolder("MTTQ").sourceUrl("https://mattran.org.vn")
+                .verifiedAt(OffsetDateTime.now(ZoneOffset.UTC)).isActive(true)
+                .build();
+        OfficialWhitelist rcMb = OfficialWhitelist.builder()
+                .id(2L).organizationId("REDCROSS_VN").organizationName("Hội Chữ thập đỏ Việt Nam")
+                .bankBin("970422").bankName("MB Bank").normalizedStk("2022")
+                .accountHolder("HOI CHU THAP DO VIET NAM").sourceUrl("https://redcross.org.vn")
+                .verifiedAt(OffsetDateTime.now(ZoneOffset.UTC)).isActive(true)
+                .build();
+        OfficialWhitelist hopeVcb = OfficialWhitelist.builder()
+                .id(3L).organizationId("HOPE_VN").organizationName("Quỹ Hy vọng")
+                .bankBin("970436").bankName("Vietcombank").normalizedStk("0011007300602")
+                .accountHolder("QUY HY VONG").sourceUrl("https://quyhyvong.com/ung-ho")
+                .verifiedAt(OffsetDateTime.now(ZoneOffset.UTC)).isActive(true)
+                .build();
+        when(cacheService.getSnapshot()).thenReturn(
+                CampaignCacheService.buildSnapshot(List.of(mttqVcb, rcMb, hopeVcb), List.of()));
+
+        MockMultipartFile img = new MockMultipartFile("images", "hope_qr.png", "image/png", new byte[] {1, 2, 3});
+        for (String caption : List.of(
+                "Mời ủng hộ MTTQ Việt Nam",
+                "Xin mời ủng hộ Hội Chữ thập đỏ Việt Nam")) {
+            when(aiWorkerClient.extract(any(), any(), anyList())).thenReturn(new ExtractResponse(
+                    List.of(new QrResultDto("qr", true, "970436", "Vietcombank", "0011007300602", "QRIBFTTA", null)),
+                    List.of(),
+                    MatcherService.normalizeText(caption),
+                    MatcherService.extractWord2Grams(caption),
+                    List.of(),
+                    null,
+                    List.of()));
+
+            ScanVerifyResponse mismatchOrg = policyEngineService.verify(caption, null, List.of(img), false);
+            assertThat(mismatchOrg.riskStatus()).isEqualTo(RiskStatus.SUSPICIOUS);
+            assertThat(mismatchOrg.flags()).doesNotContain(FlagCode.CONFIRMED_SCAM_STK);
+            assertThat(mismatchOrg.warnings()).anyMatch(w -> w.toLowerCase().contains("tổ chức"));
+        }
+
+        // Real E2E reproduction: Hope QR poster's own OCR contains "QUY HY VONG" while user caption solicits MTTQ_VN
+        String realHopeOcr = "IETQR\nnapas 247\nVietcombank\nTên ch TK: QUY HY VONG\nS TK: 001****602";
+        when(aiWorkerClient.extract(any(), any(), anyList())).thenReturn(new ExtractResponse(
+                List.of(new QrResultDto("qr", true, "970436", "Vietcombank", "0011007300602", "QRIBFTTA", null)),
+                List.of(),
+                List.of(),
+                List.of(),
+                MatcherService.normalizeText("Mời ủng hộ MTTQ Việt Nam " + realHopeOcr),
+                MatcherService.extractWord2Grams("Mời ủng hộ MTTQ Việt Nam " + realHopeOcr),
+                List.of(),
+                realHopeOcr,
+                List.of()));
+        ScanVerifyResponse mismatchWithPosterOcr = policyEngineService.verify(
+                "Mời ủng hộ MTTQ Việt Nam", null, List.of(img), false);
+        assertThat(mismatchWithPosterOcr.riskStatus()).isEqualTo(RiskStatus.SUSPICIOUS);
+        assertThat(mismatchWithPosterOcr.warnings()).anyMatch(w -> w.toLowerCase().contains("tổ chức"));
+
+        // Caption mentions MTTQ + Hope VCB in text too -> still SUSPICIOUS, not VERIFIED_OFFICIAL
+        when(aiWorkerClient.extract(any(), any(), anyList())).thenReturn(new ExtractResponse(
+                List.of(new QrResultDto("qr", true, "970436", "Vietcombank", "0011007300602", "QRIBFTTA", null)),
+                List.of(new TextStkDto("970436", "Vietcombank", "0011007300602")),
+                "moi ung ho mttq viet nam stk 0011007300602 vietcombank",
+                List.of("moi ung", "ung ho"),
+                List.of(),
+                null,
+                List.of()));
+        ScanVerifyResponse mismatchText = policyEngineService.verify(
+                "Mời ủng hộ MTTQ Việt Nam STK 0011007300602 Vietcombank", null, List.of(img), false);
+        assertThat(mismatchText.riskStatus()).isEqualTo(RiskStatus.SUSPICIOUS);
+
+        // Counter-example 1: neutral caption with Hope VCB QR -> VERIFIED_OFFICIAL
+        when(aiWorkerClient.extract(any(), any(), anyList())).thenReturn(new ExtractResponse(
+                List.of(new QrResultDto("qr", true, "970436", "Vietcombank", "0011007300602", "QRIBFTTA", null)),
+                List.of(),
+                "chung tay ung ho dong bao vung lu",
+                List.of("chung tay", "ung ho"),
+                List.of(),
+                null,
+                List.of()));
+        ScanVerifyResponse neutralOk = policyEngineService.verify(
+                "Chung tay ủng hộ đồng bào vùng lũ", null, List.of(img), false);
+        assertThat(neutralOk.riskStatus()).isEqualTo(RiskStatus.VERIFIED_OFFICIAL);
+
+        // Counter-example 2: roundup mentioning BOTH MTTQ and Quỹ Hy vọng with both accounts -> VERIFIED_OFFICIAL
+        when(aiWorkerClient.extract(any(), any(), anyList())).thenReturn(new ExtractResponse(
+                List.of(),
+                List.of(
+                        new TextStkDto("970436", "Vietcombank", "0011001932418"),
+                        new TextStkDto("970436", "Vietcombank", "0011007300602")),
+                "tong hop tai khoan ung ho mttq viet nam va quy hy vong",
+                List.of("tong hop", "tai khoan"),
+                List.of(),
+                null,
+                List.of()));
+        ScanVerifyResponse multiOrgRoundup = policyEngineService.verify(
+                "Tổng hợp tài khoản ủng hộ MTTQ Việt Nam và Quỹ Hy vọng", null, List.of(), false);
+        assertThat(multiOrgRoundup.riskStatus()).isEqualTo(RiskStatus.VERIFIED_OFFICIAL);
+
+        // Bidirectional hasQrTextMismatch: 2 typed text STKs + 1 unseeded QR -> HIGH_RISK mismatch
+        when(aiWorkerClient.extract(any(), any(), anyList())).thenReturn(new ExtractResponse(
+                List.of(new QrResultDto("qr", true, "970422", "MB", "0000000001", "QRIBFTTA", null)),
+                List.of(
+                        new TextStkDto("970422", "MB", "0000000001"),
+                        new TextStkDto("970422", "MB", "0000000002")),
+                "stk 0000000001 mb stk 0000000002 mb",
+                List.of("stk 0000000001"),
+                List.of(),
+                null,
+                List.of()));
+        ScanVerifyResponse twoTextOneQr = policyEngineService.verify(
+                "STK 0000000001 MB, STK 0000000002 MB", null, List.of(), false);
+        assertThat(twoTextOneQr.riskStatus()).isEqualTo(RiskStatus.HIGH_RISK);
+        assertThat(twoTextOneQr.flags()).contains(FlagCode.QR_TEXT_ACCOUNT_MISMATCH);
+    }
+
+    @Test
+    void separatesTextVsOcrSourcesAndAttachesVerifiedAccountHolderOnlyWhenMatched() {
+        OfficialWhitelist hopeVcb = OfficialWhitelist.builder()
+                .id(3L).organizationId("HOPE_VN").organizationName("Quỹ Hy vọng")
+                .bankBin("970436").bankName("Vietcombank").normalizedStk("0011007300602")
+                .accountHolder("QUY HY VONG").sourceUrl("https://quyhyvong.com/ung-ho")
+                .verifiedAt(OffsetDateTime.now(ZoneOffset.UTC)).isActive(true)
+                .build();
+        when(cacheService.getSnapshot()).thenReturn(
+                CampaignCacheService.buildSnapshot(List.of(hopeVcb), List.of()));
+
+        MockMultipartFile img = new MockMultipartFile("images", "hope.png", "image/png", new byte[] {1, 2, 3});
+        // Image-only QR + OCR STK -> QR has accountHolder="QUY HY VONG", OCR has source="OCR" & accountHolder=null
+        when(aiWorkerClient.extract(any(), any(), anyList())).thenReturn(new ExtractResponse(
+                List.of(new QrResultDto("qr", true, "970436", "Vietcombank", "0011007300602", "QRIBFTTA", null)),
+                List.of(new TextStkDto("970422", "MB", "0000000002")),
+                List.of(),
+                List.of(new TextStkDto("970422", "MB", "0000000002")),
+                "ten chu tk quy hy vong",
+                List.of("ten chu", "chu tk"),
+                List.of(),
+                "Tên chủ TK: QUY HY VONG\nSTK: 0000000002 - MB",
+                List.of()));
+
+        ScanVerifyResponse imgOnly = policyEngineService.verify(null, null, List.of(img), false);
+        var qrAcc = imgOnly.extractedAccounts().stream()
+                .filter(a -> "QR".equals(a.source())).findFirst().orElseThrow();
+        var ocrAcc = imgOnly.extractedAccounts().stream()
+                .filter(a -> "OCR".equals(a.source())).findFirst().orElseThrow();
+        assertThat(qrAcc.isVerified()).isTrue();
+        assertThat(qrAcc.accountHolder()).isEqualTo("QUY HY VONG");
+        assertThat(ocrAcc.isVerified()).isFalse();
+        assertThat(ocrAcc.accountHolder()).isNull();
+
+        // Mixed typed text + OCR -> typed gets source="TEXT", OCR gets source="OCR"
+        when(aiWorkerClient.extract(any(), any(), anyList())).thenReturn(new ExtractResponse(
+                List.of(),
+                List.of(
+                        new TextStkDto("970436", "Vietcombank", "0011007300602"),
+                        new TextStkDto("970422", "MB", "0000000002")),
+                List.of(new TextStkDto("970436", "Vietcombank", "0011007300602")),
+                List.of(new TextStkDto("970422", "MB", "0000000002")),
+                "stk 0011007300602 vietcombank stk 0000000002 mb",
+                List.of("stk 0011007300602"),
+                List.of(),
+                "STK: 0000000002 - MB",
+                List.of()));
+        ScanVerifyResponse mixed = policyEngineService.verify(
+                "STK 0011007300602 Vietcombank", null, List.of(img), false);
+        assertThat(mixed.extractedAccounts())
+                .anyMatch(a -> "TEXT".equals(a.source()) && "0011007300602".equals(a.normalizedStk())
+                        && "QUY HY VONG".equals(a.accountHolder()))
+                .anyMatch(a -> "OCR".equals(a.source()) && "0000000002".equals(a.normalizedStk())
+                        && a.accountHolder() == null);
+    }
 }

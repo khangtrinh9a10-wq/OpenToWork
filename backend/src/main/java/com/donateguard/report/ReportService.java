@@ -32,7 +32,9 @@ public class ReportService {
                 : request.bankBin().trim();
 
         // Anti-Data-Poisoning: official whitelists and verified campaigns are immune to community flags
-        if (campaignCacheService.getSnapshot().matchesOfficialAccount(normalizedBin, normalizedStk)) {
+        var snapshot = campaignCacheService.getSnapshot();
+        if (snapshot.matchesOfficialAccount(normalizedBin, normalizedStk)
+                || (normalizedBin == null && snapshot.matchesOfficialStkOnly(normalizedStk))) {
             throw new AppException(HttpStatus.CONFLICT, "PROTECTED_OFFICIAL_ACCOUNT",
                     "Số tài khoản này thuộc danh sách tổ chức/chiến dịch chính thống và không thể bị gắn cờ báo cáo.");
         }

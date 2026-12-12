@@ -52,6 +52,14 @@ Dùng để trích xuất đặc trưng thô (STK từ chữ, tài khoản từ 
       "normalized_stk": "0011001932418"
     }
   ],
+  "typed_stks": [
+    {
+      "bank_bin": "970436",
+      "bank_name": "Vietcombank",
+      "normalized_stk": "0011001932418"
+    }
+  ],
+  "ocr_stks": [],
   "qr_results": [
     {
       "bank_bin": "970422",
@@ -71,6 +79,7 @@ Dùng để trích xuất đặc trưng thô (STK từ chữ, tài khoản từ 
 - **Lưu ý tích hợp**:
   - Luôn giữ `normalized_stk` dưới dạng **chuỗi (`string`)**, bảo toàn toàn bộ số `0` ở đầu (`"0011001932418"`).
   - Nếu trích từ chữ mà chưa xác định được ngân hàng thì `bank_bin` và `bank_name` là `null`.
+  - `text_stks` giữ tương thích ngược (gồm cả `typed_stks` và `ocr_stks`); trường mở rộng `typed_stks` và `ocr_stks` tách nguồn văn bản người dùng gõ vs chữ OCR từ ảnh để Backend không trộn nguồn.
   - `qr_results` chỉ chứa VietQR VND chuyển đến số tài khoản (`53=704`, `58=VN`, `A000000727`, `QRIBFTTA`, CRC-16 hợp lệ). Luôn đọc `warnings`: nếu có cảnh báo `"CRC-16"` (sai/thiếu CRC) thì đánh dấu `QR_CRC_INVALID` và không xác minh an toàn, tách biệt với `"Không đọc được QR"` (ảnh không chứa QR); nếu có cảnh báo `"OCR chưa sẵn sàng"` khi ảnh cần đọc chữ thì xử lý thận trọng (không gắn `VERIFIED_OFFICIAL`).
 
 ### 2.3. `POST /v1/analyze-ai`
@@ -207,7 +216,7 @@ Endpoint kiểm tra tích hợp một lần trên kho mẫu nội bộ của AI 
    - Backend tải nội dung từ `url` công khai (nếu hợp lệ), tạo payload `multipart/form-data` gọi AI Worker (`/v1/extract` + `/v1/analyze-ai` hoặc `/v1/check`), đối chiếu STK/BIN (so sánh chuỗi, giữ số `0` đầu) với PostgreSQL chính thức, rồi trả JSON hợp nhất cho Frontend.
 2. **Các trường Backend nên chuyển tiếp cho Frontend**:
    - `status`, `qr_status`, `bank_mismatch`, `warnings`
-   - `text_accounts` / `text_stks`, `qr_accounts` / `qr_results`
+   - `text_accounts` / `text_stks`, `qr_accounts` / `qr_results` (`extracted_accounts` tách rõ `source`: `QR`, `TEXT`, `OCR`; chỉ đính kèm `account_holder` khi khớp đúng cặp `(bank_bin, normalized_stk)` trong hồ sơ đã duyệt)
    - `ocr_text` (hoặc `ocr_extracted_text`) để người dùng đối chiếu khi ảnh mờ/lẫn logo
    - `campaign` (`id`, `title`, `org`, `source`, `accounts`) nếu có
    - `similarity` (`percent`, `url`, `title`, `method`, `checked`) hoặc `null`

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 import importlib.util
 import io
 import json
@@ -11,11 +12,12 @@ import tarfile
 import tempfile
 import threading
 import unittest
+import weakref
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stdout
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import numpy as np
 import qrcode
@@ -24,7 +26,7 @@ from onnxruntime.capi import onnxruntime_pybind11_state as ort_capi
 from PIL import Image, ImageDraw, ImageFont
 from rapidocr.inference_engine.onnxruntime.main import ONNXRuntimeError
 
-from app import article_store, embeddings, engine, ocr, similarity
+from app import article_store, db_store, discovery, embeddings, engine, ocr, similarity
 from app.main import app
 from tests.test_upgrades import build_vietqr_payload, synthetic_png
 
@@ -1701,6 +1703,314 @@ class Stage6RegressionFixesTests(unittest.TestCase):
         self.assertIsNone(launcher._unsupported_ort_platform_reason("darwin", "arm64", (3, 12)))
         self.assertIsNone(launcher._unsupported_ort_platform_reason("win32", "AMD64", (3, 12)))
         self.assertIsNone(launcher._unsupported_ort_platform_reason("linux", "x86_64", (3, 12)))
+
+
+class Stage7MasterPromptRegressionTests(unittest.TestCase):
+    def test_23_no_raw_stk_leaked_externally_and_offline_blocks_all_network(self):
+        client = TestClient(app)
+        synth_stk = "0000000099"
+        spaced_stk = "0000 0000 99"
+        dotted_stk = "0000.0000.99"
+
+        # 1) DG_OFFLINE=1 + empty GEMINI_API_KEY + use_ai=true must make 0 external calls
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.dict(
+                os.environ,
+                {
+                    "DG_OFFLINE": "1",
+                    "DG_DISABLE_EMBEDDINGS": "1",
+                    "DATABASE_URL": "",
+                    "GEMINI_API_KEY": "",
+                },
+            ),
+            patch.object(article_store, "LOCAL", Path(tmp) / "cache.sqlite3"),
+            patch("app.discovery.fetch_posts", return_value=[]) as fetch_mock,
+            patch("app.discovery.search_portal_articles", return_value=[]) as portal_mock,
+        ):
+            resp = client.post(
+                "/v1/check",
+                data={
+                    "text": f"Xin chung tay ung ho gia dinh kho khan tai huyen mien nui. STK {synth_stk} MB",
+                    "use_ai": "true",
+                },
+            )
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(fetch_mock.call_count, 0)
+        self.assertEqual(portal_mock.call_count, 0)
+
+        # Even if discover() is called directly under DG_OFFLINE=1 with extra_queries, 0 network calls!
+        with (
+            patch.dict(os.environ, {"DG_OFFLINE": "1"}),
+            patch("app.discovery.fetch_posts") as fetch_mock2,
+            patch("app.discovery.search_portal_articles") as portal_mock2,
+        ):
+            docs, failed = discovery.discover(
+                f"Ung ho {synth_stk}",
+                {"status": "OK", "links": [], "search_phrase": "ung ho mien nui"},
+                extra_queries=[synth_stk, spaced_stk],
+            )
+        self.assertEqual(docs, [])
+        self.assertFalse(failed)
+        fetch_mock2.assert_not_called()
+        portal_mock2.assert_not_called()
+
+        # 2) Online discover()/check must NEVER pass raw/spaced/dotted STK into fetch_posts or search_portal_articles
+        seen_queries: list[str] = []
+
+        def fake_fetch(_host, params):
+            seen_queries.append(json.dumps(params, ensure_ascii=False))
+            return []
+
+        def fake_portal(_host, query):
+            seen_queries.append(str(query))
+            return []
+
+        clean_online_env = {
+            k: v
+            for k, v in os.environ.items()
+            if k not in {"DG_OFFLINE", "HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE"}
+        }
+        clean_online_env["DG_DISABLE_EMBEDDINGS"] = "1"
+        clean_online_env["DATABASE_URL"] = ""
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.dict(os.environ, clean_online_env, clear=True),
+            patch.object(article_store, "LOCAL", Path(tmp) / "cache.sqlite3"),
+            patch("app.main.assist", return_value={"status": "OK", "links": [], "checks": ["ORGANIZER"], "search_phrase": "cuu tro"}),
+            patch("app.discovery.fetch_posts", side_effect=fake_fetch),
+            patch("app.discovery.search_portal_articles", side_effect=fake_portal),
+        ):
+            r_online = client.post(
+                "/v1/check",
+                data={
+                    "text": f"Keu goi cuu tro khan cap. STK {synth_stk} MB hoac {spaced_stk} hoac {dotted_stk}",
+                    "use_ai": "true",
+                },
+            )
+        self.assertEqual(r_online.status_code, 200)
+        joined_queries = " ".join(seen_queries)
+        self.assertNotIn(synth_stk, joined_queries)
+        self.assertNotIn(spaced_stk, joined_queries)
+        self.assertNotIn(dotted_stk, joined_queries)
+
+        with (
+            patch.dict(os.environ, clean_online_env, clear=True),
+            patch("app.discovery.fetch_posts", side_effect=fake_fetch),
+            patch("app.discovery.search_portal_articles", side_effect=fake_portal),
+        ):
+            discovery.discover(
+                f"Ung ho {synth_stk} {spaced_stk} {dotted_stk}",
+                {"status": "OK", "links": [], "search_phrase": synth_stk},
+                extra_queries=[synth_stk, spaced_stk, dotted_stk],
+            )
+        self.assertNotIn(synth_stk, " ".join(seen_queries))
+        self.assertNotIn(spaced_stk, " ".join(seen_queries))
+        self.assertNotIn(dotted_stk, " ".join(seen_queries))
+
+        # 3) match_official_accounts must NOT match a subset when another account lacks BIN
+        doc_only_first = {
+            "url": "https://redcross.org.vn/a.html",
+            "extracted_accounts": [("Vietcombank", "0011001932418")],
+        }
+        matched_doc, matched_pairs = discovery.match_official_accounts(
+            [doc_only_first],
+            [("Vietcombank", "0011001932418"), ("", "9999888877")],
+        )
+        self.assertIsNone(matched_doc)
+        self.assertEqual(matched_pairs, [])
+
+        # 4) persist_official_discovery must NOT fabricate account_holder from title or publisher
+        mock_cur = MagicMock()
+        mock_conn = MagicMock()
+        mock_conn.__enter__.return_value = mock_conn
+        mock_conn.cursor.return_value.__enter__.return_value = mock_cur
+        trusted_doc = {
+            "url": "https://redcross.org.vn/bai-viet-moi.html",
+            "publisher": "redcross.org.vn",
+            "title": "Tieu de bai bao khong phai ten chu tai khoan",
+            "body_text": "Noi dung keu goi hop le",
+        }
+        with (
+            patch.dict(os.environ, {"DATABASE_URL": "postgresql://fake/db"}),
+            patch("app.db_store._connect", return_value=mock_conn),
+        ):
+            ok = db_store.persist_official_discovery(trusted_doc, [("MB", "2022")])
+        self.assertTrue(ok)
+        camp_params = mock_cur.execute.call_args_list[0].args[1]
+        wl_params = mock_cur.execute.call_args_list[1].args[1]
+        camp_accounts = json.loads(camp_params[5])
+        self.assertEqual(camp_accounts[0]["account_holder"], "")
+        self.assertEqual(wl_params[5], "")
+
+        # 5) /v1/check with use_ai=true + bad-CRC warning must NOT upgrade via official_discovery
+        valid_qr = build_vietqr_payload("970422", "0000000001")
+        bad_qr = valid_qr[:-1] + (b"0" if valid_qr[-1:] != b"0" else b"1")
+        doc_match_txt = {
+            "url": "https://redcross.org.vn/ok.html",
+            "title": "Chuong trinh ok",
+            "published": "2026-12-12",
+            "checked": "2026-12-12",
+            "signature": [],
+            "publisher": "redcross.org.vn",
+            "body_text": "STK 0000000001 MB",
+            "extracted_accounts": [("MB", "0000000001")],
+        }
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.dict(os.environ, {"DG_DISABLE_EMBEDDINGS": "1", "DATABASE_URL": ""}),
+            patch.object(article_store, "LOCAL", Path(tmp) / "cache.sqlite3"),
+            patch("app.main.assist", return_value={"status": "OK", "links": [], "checks": ["ORGANIZER"]}),
+            patch("app.main.discover", return_value=([doc_match_txt], False)),
+            patch("app.main.db_store.persist_official_discovery") as persist_mock,
+            patch("app.main.article_store.sync", return_value=([], [])),
+        ):
+            chk_bad = client.post(
+                "/v1/check",
+                data={
+                    "text": "Chung tay ung ho dong bao vung lu STK 0000000001 MB",
+                    "qr_raw_payload": bad_qr.decode("ascii"),
+                    "use_ai": "true",
+                },
+            )
+        self.assertEqual(chk_bad.status_code, 200)
+        self.assertNotEqual(chk_bad.json()["status"], "MATCH")
+        persist_mock.assert_not_called()
+
+    def test_32_ocr_tie_preserves_better_vietnamese_labels_and_picks_tier2_when_better(self):
+        png = synthetic_png()
+        t1_clean = "VIETCOMBANK\nTên chủ TK: QUY HY VONG\nSố tài khoản: 001****602"
+        t2_degraded = "VIETQR\nTên ch TK: QUY HY VONG\nSố tài khoản: 001****602"
+        with (
+            patch("app.ocr.recognize", return_value=t1_clean),
+            patch("app.ocr.recognize_rapidocr", return_value=t2_degraded),
+        ):
+            chosen = ocr.recognize_with_fallback(png, require_account=True, qr_count=1)
+        self.assertEqual(chosen, t1_clean)
+
+        # Counter-example: Tier-1 misses masked STK & holder label, Tier-2 recovers them -> pick Tier-2
+        t1_missing = "VIETCOMBANK\nQUY HY VONG"
+        t2_recovered = "VIETCOMBANK\nTên chủ TK: QUY HY VONG\nSố tài khoản: 001****602"
+        with (
+            patch("app.ocr.recognize", return_value=t1_missing),
+            patch("app.ocr.recognize_rapidocr", return_value=t2_recovered),
+        ):
+            chosen2 = ocr.recognize_with_fallback(png, require_account=True, qr_count=1)
+        self.assertEqual(chosen2, t2_recovered)
+
+    def test_34_extract_separates_typed_stks_and_ocr_stks_preserving_text_stks(self):
+        client = TestClient(app)
+        png = synthetic_png()
+        with patch("app.main.recognize_with_fallback", return_value="STK: 0000000002 - MB"):
+            ext = client.post(
+                "/v1/extract",
+                data={"text": "Ủng hộ STK 2022 MB", "need_ocr": "true"},
+                files=[("images", ("banner.png", png, "image/png"))],
+            )
+        self.assertEqual(ext.status_code, 200)
+        body = ext.json()
+        self.assertEqual(
+            [x["normalized_stk"] for x in body["text_stks"]],
+            ["2022", "0000000002"],
+        )
+        self.assertEqual(
+            body["typed_stks"],
+            [{"bank_bin": "970422", "bank_name": "MB", "normalized_stk": "2022"}],
+        )
+        self.assertEqual(
+            body["ocr_stks"],
+            [{"bank_bin": "970422", "bank_name": "MB", "normalized_stk": "0000000002"}],
+        )
+
+        # Image-only request must have typed_stks=[] and ocr_stks=[...]
+        with patch("app.main.recognize_with_fallback", return_value="STK: 0000000002 - MB"):
+            ext_img = client.post(
+                "/v1/extract",
+                files=[("images", ("banner.png", png, "image/png"))],
+            )
+        self.assertEqual(ext_img.status_code, 200)
+        self.assertEqual(ext_img.json()["typed_stks"], [])
+        self.assertEqual(
+            ext_img.json()["ocr_stks"],
+            [{"bank_bin": "970422", "bank_name": "MB", "normalized_stk": "0000000002"}],
+        )
+
+    def test_4_blank_preflight_extreme_aspect_padding_and_weakref_release(self):
+        # 1) Uniform blank 1120x165 image skips real RapidOCR engine call and returns ""
+        blank = Image.new("RGB", (1120, 165), "white")
+        buf = io.BytesIO()
+        blank.save(buf, format="PNG")
+        blank_bytes = buf.getvalue()
+        self.assertTrue(ocr._is_uniform_blank(np.asarray(blank)))
+
+        class FakeRapidOcrStub:
+            __module__ = "rapidocr.main"
+
+            def __init__(self):
+                self.calls = 0
+
+            def __call__(self, _arr):
+                self.calls += 1
+
+        stub_eng = FakeRapidOcrStub()
+        with patch("app.ocr._get_rapidocr", return_value=stub_eng):
+            out = ocr.recognize_rapidocr(blank_bytes)
+        self.assertEqual(out, "")
+        self.assertEqual(stub_eng.calls, 0)
+
+        # 2) Extreme horizontal strip (1120x165 with text) pads short side so upscaling to 736 keeps long <= 2048
+        strip = np.full((165, 1120, 3), 255, dtype=np.uint8)
+        strip[60:100, 100:500] = 0
+        prepared = ocr._prepare_rapidocr_array(strip)
+        h, w = prepared.shape[:2]
+        scale = 736.0 / min(h, w) if min(h, w) < 736 else 1.0
+        self.assertLessEqual(round(max(h, w) * scale), 2048)
+        self.assertEqual(w, 1120)
+        self.assertGreater(h, 165)
+
+        # Normal portrait QR (547x738) must remain untouched
+        portrait = np.full((738, 547, 3), 255, dtype=np.uint8)
+        portrait[100:600, 50:500] = 0
+        prepared_p = ocr._prepare_rapidocr_array(portrait)
+        self.assertEqual(prepared_p.shape, (738, 547, 3))
+
+        # 3) Retired GPU engine must be weakref-only and GC-able after fallback
+        ocr.reset_runtime()
+
+        class DummyGpuEngine:
+            def __call__(self, _arr):
+                raise ort_capi.Fail("CUDA BFCArena error")
+
+        class DummyCpuEngine:
+            def __call__(self, _arr):
+                return type("R", (), {"txts": ("STK 4338 MB",)})()
+
+        gpu_ref_holder: list[weakref.ref[object]] = []
+
+        def build_gc(*, use_cuda: bool):
+            if use_cuda:
+                eng = DummyGpuEngine()
+                gpu_ref_holder.append(weakref.ref(eng))
+                return (eng, {"det": ["CUDAExecutionProvider"], "rec": ["CUDAExecutionProvider"]}, {}, 4)
+            return (DummyCpuEngine(), {"det": ["CPUExecutionProvider"], "rec": ["CPUExecutionProvider"]}, {}, 4)
+
+        png_txt = Image.new("RGB", (320, 96), "white")
+        ImageDraw.Draw(png_txt).text((20, 30), "STK 4338 MB", fill="black")
+        b_txt = io.BytesIO()
+        png_txt.save(b_txt, format="PNG")
+        with (
+            patch.dict(os.environ, {"DG_DEVICE": "auto", "DG_OCR_DEVICE": "auto"}),
+            patch(
+                "onnxruntime.get_available_providers",
+                return_value=["CUDAExecutionProvider", "CPUExecutionProvider"],
+            ),
+            patch("app.ocr._build_rapidocr", side_effect=build_gc),
+        ):
+            ocr.warmup_ocr()
+            self.assertEqual(ocr.recognize_rapidocr(b_txt.getvalue()), "STK 4338 MB")
+        gc.collect()
+        self.assertEqual(len(gpu_ref_holder), 1)
+        self.assertIsNone(gpu_ref_holder[0]())
 
 
 if __name__ == "__main__":

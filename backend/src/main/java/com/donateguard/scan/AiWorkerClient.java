@@ -49,11 +49,24 @@ public class AiWorkerClient {
     public record ExtractResponse(
             List<QrResultDto> qrResults,
             List<TextStkDto> textStks,
+            List<TextStkDto> typedStks,
+            List<TextStkDto> ocrStks,
             String normalizedText,
             @JsonProperty("word_2grams") List<String> word2grams,
             List<ImageHashDto> imageHashes,
             String ocrExtractedText,
             List<String> warnings) {
+
+        public ExtractResponse(
+                List<QrResultDto> qrResults,
+                List<TextStkDto> textStks,
+                String normalizedText,
+                List<String> word2grams,
+                List<ImageHashDto> imageHashes,
+                String ocrExtractedText,
+                List<String> warnings) {
+            this(qrResults, textStks, null, null, normalizedText, word2grams, imageHashes, ocrExtractedText, warnings);
+        }
 
         public List<QrResultDto> safeQrResults() {
             return qrResults != null ? qrResults : List.of();
@@ -61,6 +74,14 @@ public class AiWorkerClient {
 
         public List<TextStkDto> safeTextStks() {
             return textStks != null ? textStks : List.of();
+        }
+
+        public List<TextStkDto> safeTypedStks() {
+            return typedStks != null ? typedStks : List.of();
+        }
+
+        public List<TextStkDto> safeOcrStks() {
+            return ocrStks != null ? ocrStks : List.of();
         }
 
         public List<String> safeWord2grams() {

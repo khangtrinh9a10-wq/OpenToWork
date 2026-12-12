@@ -18,7 +18,19 @@ public final class ScanDto {
             String bankName,
             String normalizedStk,
             boolean isVerified,
-            Boolean qrCrcValid) {}
+            Boolean qrCrcValid,
+            String accountHolder) {
+
+        public ExtractedAccountDto(
+                String source,
+                String bankBin,
+                String bankName,
+                String normalizedStk,
+                boolean isVerified,
+                Boolean qrCrcValid) {
+            this(source, bankBin, bankName, normalizedStk, isVerified, qrCrcValid, null);
+        }
+    }
 
     public record SuspectAccountDto(
             String bankBin,

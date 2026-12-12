@@ -1,6 +1,7 @@
 """Only published posts returned by an allowlisted official publisher. Never dereference a model-generated URL."""
 
 import json
+import os
 import re
 import ssl
 from datetime import date
@@ -15,9 +16,24 @@ from .similarity import compare, signature
 WP_HOSTS = ("redcross.org.vn", "quyhyvong.com")
 PORTAL_HOSTS = ("mattran.org.vn", "m.mattran.org.vn", "baochinhphu.vn")
 HOSTS = WP_HOSTS + PORTAL_HOSTS
+_TRUTHY_FLAGS = frozenset({"1", "true", "yes", "on"})
+_DIGITS_SEQUENCE_RE = re.compile(r"(?:\d[\s.\-]*){4,}")
+
+
+def _is_offline() -> bool:
+    for key in ("DG_OFFLINE", "HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE"):
+        if os.getenv(key, "").strip().lower() in _TRUTHY_FLAGS:
+            return True
+    return False
+
+
+def _contains_account_digits(value: str) -> bool:
+    return bool(value and _DIGITS_SEQUENCE_RE.search(value))
 
 
 def fetch_posts(host, params):
+    if _is_offline():
+        return []
     if host not in WP_HOSTS:
         raise ValueError("Publisher not supported")
     opts = dict(per_page=4, _fields="id,link,title,content,date,status,type", **params)
@@ -41,6 +57,8 @@ def fetch_posts(host, params):
 
 
 def _fetch_html(url, expected_hosts):
+    if _is_offline():
+        return ""
     parts = urlsplit(url)
     if parts.scheme != "https" or parts.netloc not in expected_hosts:
         raise ValueError("URL outside official allowlist")
@@ -66,7 +84,11 @@ def _fetch_html(url, expected_hosts):
 
 def search_portal_articles(host, query):
     """Best-effort allowlisted search on official national portals (mattran/baochinhphu)."""
+    if _is_offline():
+        return []
     if host not in PORTAL_HOSTS:
+        return []
+    if _contains_account_digits(query or ""):
         return []
     search_url = (
         f"https://{host}/tim-kiem.htm"
@@ -165,9 +187,11 @@ def _to_canonical_bin_pairs(accounts):
 
 
 def match_official_accounts(docs, user_accounts):
-    """Deterministically verify if an official allowlisted document lists all user (bank_bin, stk) pairs."""
+    """Deterministically verify if an official allowlisted document lists ALL user (bank_bin, stk) pairs."""
+    if not docs or not user_accounts:
+        return None, []
     user_pairs = _to_canonical_bin_pairs(user_accounts)
-    if not docs or not user_pairs:
+    if len(user_pairs) != len(user_accounts):
         return None, []
     needed = {(b_bin, stk) for b_bin, _, stk in user_pairs}
     for doc in docs:
@@ -183,8 +207,10 @@ def match_official_accounts(docs, user_accounts):
 
 
 def discover(text, ai, extra_queries=None):
-    """Discover and verify posts only on official allowlisted publishers."""
-    if ai.get("status") != "OK" and not extra_queries:
+    """Discover and verify posts only on official allowlisted publishers (never send raw STKs)."""
+    if _is_offline():
+        return [], False
+    if ai.get("status") != "OK":
         return [], False
     requests = []
     for item in ai.get("links", [])[:2]:
@@ -192,17 +218,26 @@ def discover(text, ai, extra_queries=None):
         if parts.netloc in WP_HOSTS and re.fullmatch(r"/[a-z0-9-]+\.html", parts.path):
             requests.append((parts.netloc, {"slug": parts.path[1:-5]}, item["url"]))
     term = ai.get("search_phrase", "").strip()
-    if (
-        3 <= len(term) <= 64
-        and len(term.split()) <= 7
-        and all(c.isalpha() or c == " " for c in term)
-        and words(term) in words(text)
-    ):
-        requests.extend((host, {"search": term}, None) for host in WP_HOSTS)
+    grounded_term = (
+        term
+        if (
+            3 <= len(term) <= 64
+            and len(term.split()) <= 7
+            and all(c.isalpha() or c == " " for c in term)
+            and not _contains_account_digits(term)
+            and words(term) in words(text)
+        )
+        else ""
+    )
+    if grounded_term:
+        requests.extend((host, {"search": grounded_term}, None) for host in WP_HOSTS)
 
     for q in extra_queries or []:
         clean_q = (q or "").strip()
-        if 4 <= len(clean_q) <= 64:
+        if (
+            4 <= len(clean_q) <= 64
+            and not _contains_account_digits(clean_q)
+        ):
             requests.extend((host, {"search": clean_q}, clean_q) for host in WP_HOSTS)
 
     selected = {}
@@ -218,13 +253,7 @@ def discover(text, ai, extra_queries=None):
                     if doc["url"] != expected:
                         continue
                     selected[doc["url"]] = doc
-                elif (
-                    expected
-                    and any(
-                        str(stk) == expected
-                        for _, stk in doc.get("extracted_accounts") or []
-                    )
-                ) or (compare(query, doc["signature"]) or 0) >= 45:
+                elif (compare(query, doc["signature"]) or 0) >= 45:
                     selected[doc["url"]] = doc
         except (
             httpx.HTTPError,
@@ -236,13 +265,12 @@ def discover(text, ai, extra_queries=None):
         ):
             failed = True
 
-    if extra_queries and not selected:
+    if not selected and grounded_term:
         for portal_host in ("baochinhphu.vn", "m.mattran.org.vn"):
-            for q in (extra_queries or [])[:2]:
-                try:
-                    for doc in search_portal_articles(portal_host, q):
-                        selected[doc["url"]] = doc
-                except (httpx.HTTPError, OSError, ValueError):
-                    failed = True
+            try:
+                for doc in search_portal_articles(portal_host, grounded_term):
+                    selected[doc["url"]] = doc
+            except (httpx.HTTPError, OSError, ValueError):
+                failed = True
 
     return list(selected.values()), failed

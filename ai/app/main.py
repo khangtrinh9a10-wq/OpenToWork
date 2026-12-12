@@ -179,13 +179,15 @@ def extract_features(
     need_ocr: bool = Form(False),
 ):
     response.headers["Cache-Control"] = "no-store"
-    content, ocr_text, pairs, warnings, img_hashes, _, _, text_accounts = read_inputs(
+    content, ocr_text, pairs, warnings, img_hashes, typed_accounts, ocr_accounts, text_accounts = read_inputs(
         text, images or [], qr_raw_payload, need_ocr or not text.strip()
     )
     normalized = words(content).strip()
     tokens = normalized.split()
     return {
         "text_stks": [account(pair) for pair in text_accounts],
+        "typed_stks": [account(pair) for pair in typed_accounts],
+        "ocr_stks": [account(pair) for pair in ocr_accounts],
         "qr_results": [
             dict(account(pair), crc_valid=True, service_code="QRIBFTTA")
             for pair in pairs
@@ -410,15 +412,15 @@ def check(
     )
 
     if result["status"] == "UNVERIFIED":
-        extra_queries = (
-            [str(stk) for _, stk in all_accounts[:2]]
-            if use_ai and all_accounts
-            else None
-        )
-        advice_res, docs = advise(content, use_ai, extra_queries=extra_queries)
+        advice_res, docs = advise(content, use_ai)
         result.update(advice_res)
 
-        if use_ai and all_accounts and result["qr_status"] != "CONFLICT":
+        if (
+            use_ai
+            and all_accounts
+            and result["qr_status"] != "CONFLICT"
+            and not result["warnings"]
+        ):
             matched_doc, matched_pairs = match_official_accounts(docs, all_accounts)
             if matched_doc and matched_pairs:
                 persisted = db_store.persist_official_discovery(matched_doc, matched_pairs)

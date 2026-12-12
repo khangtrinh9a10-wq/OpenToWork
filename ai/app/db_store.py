@@ -191,7 +191,7 @@ def persist_official_discovery(doc: dict, matched_pairs: list[tuple[str, str]]) 
             {
                 "bank_bin": bank_bin,
                 "bank_name": bank_name,
-                "account_holder": (doc.get("title") or publisher)[:120],
+                "account_holder": (doc.get("account_holder") or "").strip()[:120],
                 "normalized_stk": str(stk),
             }
         )
