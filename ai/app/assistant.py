@@ -18,11 +18,10 @@ from .engine import ROOT, words
 
 
 def settings():
-    file = (
-        dotenv_values(ROOT / ".env", interpolate=False)
-        if (ROOT / ".env").exists()
-        else {}
-    )
+    file = {}
+    for env_path in (ROOT.parent / ".env", ROOT / ".env"):
+        if env_path.exists():
+            file.update(dotenv_values(env_path, interpolate=False))
 
     def get(key, fallback=""):
         return (os.getenv(key, file.get(key)) or fallback).strip()
@@ -130,7 +129,7 @@ def ask(key, model, text, candidates):
         endpoint,
         json=payload,
         headers={"x-goog-api-key": key},
-        timeout=6.0,
+        timeout=12.0,
         follow_redirects=False,
         trust_env=False,
     )

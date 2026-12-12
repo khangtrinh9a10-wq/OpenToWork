@@ -8,3 +8,4 @@ beautifulsoup4==4.15.0
 httpx==0.29.0
 python-dotenv==1.2.4
 tesserocr==2.13.0
+pydantic==2.14.4

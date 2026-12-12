@@ -1,56 +1,112 @@
-# DonateGuard AI worker
+# DonateGuard AI Worker (`ai/`)
 
-Dịch vụ Python nội bộ do Long phụ trách. Backend gửi chữ, ảnh hoặc payload QR. Worker trả bằng chứng để backend đối chiếu với kho chính thức của nhóm. Dữ liệu đi kèm chỉ dùng cho thử nghiệm.
+Dịch vụ Python / FastAPI nội bộ do **Long (AI Engineer)** phụ trách trong hệ thống **DonateGuard VN**.
+Worker tiếp nhận văn bản, ảnh hoặc chuỗi QR từ Backend để trích xuất tài khoản ngân hàng, giải mã VietQR, chạy OCR tiếng Việt cục bộ, so khớp văn bản tham chiếu và tư vấn kiểm tra qua Gemini khi được phép.
 
-## Chạy trên Windows với Python 3.12
+> Tài liệu liên quan:
+> - Hướng dẫn & cấu trúc toàn repo: [README.md gốc](../README.md)
+> - Quy ước nhóm toàn repo: [AGENTS.md](../AGENTS.md)
+> - Quy ước & danh sách Skills cho AI Engineer: [ai/AGENTS.md](AGENTS.md)
+> - Hợp đồng dữ liệu AI ↔ Backend ↔ Frontend: [CONTRACT.md](../CONTRACT.md)
 
-Từ thư mục `ai/`, chạy trong PowerShell.
+---
+
+## 1. Kiến trúc thư mục `ai/`
+
+```text
+ai/
+├── app/
+│   ├── main.py            # FastAPI endpoints (/health, /v1/extract, /v1/analyze-ai, /v1/check)
+│   ├── engine.py          # Chuẩn hóa tiếng Việt, trích STK, bảng NAPAS BIN, giải mã VietQR (CRC-16/TLV), phân tích đối chiếu
+│   ├── ocr.py             # OCR tiếng Việt cục bộ bằng tesserocr (+ pass fallback autocontrast)
+│   ├── similarity.py      # Dấu vân văn bản word_pair_v1 (70% độ bao phủ + 30% cosine nhị phân)
+│   ├── assistant.py       # Che dữ liệu nhạy cảm (redact) và gọi Gemini có kiểm soát schema Pydantic
+│   ├── discovery.py       # Tra cứu bài công bố chính thức (redcross.org.vn, quyhyvong.com)
+│   ├── article_store.py   # Cache SQLite cục bộ dấu vân bài công khai (data/articles.sqlite3)
+│   └── tessdata/          # Dữ liệu ngôn ngữ vie.traineddata (Apache 2.0)
+├── data/
+│   ├── curated/           # Kho mẫu thử nghiệm (campaigns.json, fingerprints.json)
+│   └── inbox/             # Chỉ mục bài báo tham khảo (articles.csv)
+├── tests/                 # Bộ kiểm thử đơn vị & luồng tích hợp
+├── AGENTS.md              # Quy ước & danh sách Antigravity Skills cho AI Engineer
+└── README.md              # Tài liệu hướng dẫn chi tiết cho AI Worker
+```
+
+> Lưu ý: `requirements.txt`, `requirements-dev.txt`, `.env.example`, `.gitignore` và `CONTRACT.md` được đặt tại **thư mục gốc repo** (`../`) để cả team dễ dàng cài đặt và đồng bộ.
+
+---
+
+## 2. Cài đặt & chạy nhanh (Windows, Python 3.12 x64)
+
+Mở PowerShell tại `D:\OpenToWork\ai`:
 
 ```powershell
-python -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -r requirements.txt
-.\.venv\Scripts\python.exe -m unittest discover -s tests -v
+# 1. Tạo môi trường ảo riêng cho ai/
+py -3.12 -m venv .venv
+
+# 2. Cài thư viện dùng chung từ thư mục gốc (hoặc ..\requirements.txt cho runtime)
+.\.venv\Scripts\python.exe -m pip install -r ..\requirements-dev.txt
+.\.venv\Scripts\python.exe -m pip check
+
+# 3. (Tùy chọn) Tạo tệp .env ở thư mục gốc từ mẫu nếu chưa có
+if (-not (Test-Path ..\.env)) { Copy-Item ..\.env.example ..\.env }
+# Điền GEMINI_API_KEY vào ..\.env nếu muốn bật use_ai=true (tệp .env đã được .gitignore loại trừ)
+```
+
+Khởi chạy server FastAPI tại cổng `8000`:
+
+```powershell
 .\.venv\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8000 --no-access-log
 ```
 
-Mở [Swagger](http://127.0.0.1:8000/docs) để thử. Môi trường khác Windows có thể cần cài thư viện hệ thống Tesseract và Leptonica cho `tesserocr`. Dữ liệu nhận dạng tiếng Việt nằm trong [app/tessdata](app/tessdata/) và lấy từ [tessdata_fast](https://github.com/tesseract-ocr/tessdata_fast) theo [Apache 2.0](app/tessdata/LICENSE).
+Mở Swagger UI để kiểm thử trực quan: **http://127.0.0.1:8000/docs**
 
-## API cho backend
+> **Lưu ý cho Linux/macOS/Docker**: cần cài đặt thêm thư viện hệ thống Tesseract và Leptonica trước khi cài `tesserocr`.
 
-Các endpoint POST dùng multipart/form-data. Tối đa 12.000 ký tự văn bản, 4.096 ký tự QR thô và 5 MiB mỗi ảnh JPEG, PNG hoặc WebP, tối đa 16 triệu điểm ảnh. Không nhận link bài viết trực tiếp. Backend tải bài và ảnh theo chính sách truy cập của nhóm.
+---
 
-| Endpoint | Trường nhập | Kết quả |
-|---|---|---|
-| `GET /health` | Không có | `{"status":"ok"}` |
-| `POST /v1/extract` | `text`, `qr_raw_payload`, `images` lặp tối đa 3 lần, `need_ocr` | `text_stks`, `qr_results`, `ocr_extracted_text`, `normalized_text`, `word_2grams`, `warnings` |
-| `POST /v1/analyze-ai` | `redacted_text`, `images` tối đa 3, `need_ocr`, `use_ai` | `ai_status`, `ai.checks`, `ai.links`, `ocr_extracted_text`, `saved_articles`, `source_error`, `warnings` |
-| `POST /v1/check` | `text`, `image` đơn, `qr_raw_payload`, `use_ai` | Kiểm tra tích hợp trên kho mẫu. Xem `status`, `qr_status`, `bank_mismatch`, `similarity`, `campaign`, `warnings` và `ai`. |
+## 3. Kiểm thử & Chất lượng mã nguồn
 
-Ví dụ thử từ PowerShell khi worker đang chạy.
+Từ `D:\OpenToWork\ai`:
 
 ```powershell
+# Lint với ruff
+.\.venv\Scripts\python.exe -m ruff check app tests
+
+# Chạy toàn bộ unit test (unittest hoặc pytest)
+.\.venv\Scripts\python.exe -m unittest discover -s tests -v
+.\.venv\Scripts\python.exe -m pytest -q
+```
+
+- Test mặc định sử dụng fixture tổng hợp và mock cho Gemini nên không gọi mạng thật.
+- Để chạy thêm ca OCR ảnh chụp thực tế (`test_real_image`), đặt biến môi trường `DG_TEST_IMAGE` trỏ tới ảnh nằm **ngoài repo**.
+
+---
+
+## 4. Thử nhanh các API chính bằng PowerShell
+
+Chi tiết đầy đủ về schema, giới hạn, enum và mã lỗi xem tại [CONTRACT.md](../CONTRACT.md).
+
+```powershell
+# Health check
+curl.exe -s http://127.0.0.1:8000/health
+
+# Trích xuất STK từ văn bản
 curl.exe -s -F "text=STK 0011.00.1932418 VCB" http://127.0.0.1:8000/v1/extract
+
+# Kiểm tra tích hợp đối chiếu kho mẫu (MATCH)
 curl.exe -s -F "text=Quy Hy Vong - Anh sang hoc duong - STK 73007300602 TPBank" http://127.0.0.1:8000/v1/check
+
+# Kiểm tra ca chưa có chiến dịch với Gemini (khi đã đặt GEMINI_API_KEY trong .env ở gốc)
+curl.exe -s -F "text=Chung tay ho tro dong bao mien Trung khac phuc hau qua bao lu." -F "use_ai=true" http://127.0.0.1:8000/v1/check
 ```
 
-Mỗi phần tử của `text_stks` có dạng sau.
+---
 
-```json
-{"bank_bin":"970436","bank_name":"Vietcombank","normalized_stk":"0011001932418"}
-```
+## 5. Cấu hình Gemini tùy chọn & Bảo mật
 
-Nếu chưa biết ngân hàng thì hai trường ngân hàng là null. `qr_results` chỉ chứa tài khoản VietQR VND hợp lệ về cấu trúc, kèm `service_code=QRIBFTTA` và `crc_valid=true`. Luôn đọc `warnings` nếu danh sách trống. Khi không có chữ, extract và check tự chạy OCR trên ảnh. Nếu có cả hai, extract hỗ trợ `need_ocr=true` để đọc thêm. Lỗi đầu vào trả 400, 413 hoặc 422.
-
-## Cách đọc kết quả
-
-- `MATCH` là khớp dữ liệu mẫu. `DIFFERENT` là có cặp ngân hàng và STK ngoài hồ sơ. `CONFLICT` là QR lệch nội dung. `REVIEW` cần kiểm tra thêm. `UNVERIFIED` chưa gắn được với chiến dịch nào.
-- Khi đủ ít nhất 10 cặp từ khác nhau mỗi bên, điểm so chữ kết hợp 70% độ bao phủ và 30% cosine nhị phân. `similarity.percent` nằm trong 0–100. Khi thiếu bằng chứng, `similarity` có thể null. Điểm này không phải xác suất lừa đảo.
-- Kho mẫu có 8 hồ sơ công khai, 19 cặp ngân hàng–STK và 6 dấu vân văn bản. Nguồn và ngày kiểm tra nằm trong [campaigns.json](data/curated/campaigns.json). [Chỉ mục bài](data/inbox/articles.csv) lấy từ [Hội Chữ thập đỏ Việt Nam](https://redcross.org.vn/danh-sach-bai-viet), chỉ dùng để tìm bài liên quan. Không dùng kho mẫu để hướng dẫn chuyển tiền.
-
-## Gemini tùy chọn
-
-Tạo `.env` tại `ai/` theo `.env.example`, hoặc đặt biến môi trường `GEMINI_API_KEY` và `GEMINI_MODEL`. Chỉ bật `use_ai=true` cho nội dung công khai được phép chia sẻ. Mặc định tắt. Bộ lọc số và thông tin liên hệ có thể bỏ sót dữ liệu cá nhân. API có thể phát sinh phí.
-
-Gemini chọn nguồn và từ khóa. Worker truy vấn bài đã công bố của Hội Chữ thập đỏ Việt Nam và Quỹ Hy vọng. Kết quả tự lưu gồm metadata và dấu vân văn bản trong `data/articles.sqlite3` trên máy chạy. Tài khoản nhận tiền không được thêm vào danh sách xác minh tự động. `NO_KEY`, `OFF`, `NO_TEXT`, `SKIPPED` và `UNAVAILABLE` cho biết vì sao không có gợi ý. `OK` chỉ xác nhận bước phân tích thành công.
-
-Test mặc định sử dụng dữ liệu mô phỏng cho Gemini. Đặt `DG_TEST_IMAGE` trỏ tới ảnh thử TPBank của Quỹ Hy vọng nếu muốn chạy thêm ca OCR tùy chọn. Giữ ảnh riêng ngoài repo.
+- Biến môi trường trong `.env` ở gốc (hỗ trợ override cục bộ bằng `ai/.env` nếu cần):
+  - `GEMINI_API_KEY`: API key Gemini Developer API (`https://generativelanguage.googleapis.com/v1beta`).
+  - `GEMINI_MODEL`: mặc định `gemini-3.1-flash-lite`.
+- Chỉ bật `use_ai=true` cho **nội dung công khai được phép chia sẻ**. Bộ lọc `redact()` loại bỏ URL, email, số điện thoại, số CCCD/STK nhưng vẫn có thể sót tên riêng hoặc chi tiết nhạy cảm trong văn xuôi.
+- **Không bao giờ** commit `.env`, khóa API, `.venv/`, `data/articles.sqlite3`, ảnh người dùng hoặc `HANDOFF.md` lên GitHub.

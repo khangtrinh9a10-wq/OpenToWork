@@ -25,6 +25,20 @@ BANKS = {
     "VPBank": ("970432", "vpbank|vp bank"),
     "TPBank": ("970423", "tpbank|tp bank"),
     "Sacombank": ("970403", "sacombank|stb"),
+    "SHB": ("970443", "shb|sai gon ha noi"),
+    "HDBank": ("970437", "hdbank|hd bank"),
+    "OCB": ("970448", "ocb|phuong dong"),
+    "MSB": ("970426", "msb|maritime bank|hang hai"),
+    "LPBank": ("970449", "lpbank|lienvietpostbank|loc phat"),
+    "SeABank": ("970440", "seabank|sea bank|dong nam a"),
+    "Eximbank": ("970431", "eximbank|xuat nhap khau"),
+    "Nam A Bank": ("970428", "nam a bank|namabank"),
+    "ABBANK": ("970425", "abbank|an binh"),
+    "PVcomBank": ("970412", "pvcombank|dai chung"),
+    "BVBank": ("970454", "bvbank|ban viet|vietcapitalbank"),
+    "Shinhan Bank": ("970424", "shinhan bank|shinhan"),
+    "CAKE": ("546034", "cake by vpbank"),
+    "Timo": ("963388", "timo"),
 }
 BY_BIN = {value[0]: name for name, value in BANKS.items()}
 BANK_RE = re.compile(r"\b(?:" + "|".join(v[1] for v in BANKS.values()) + r")\b")
