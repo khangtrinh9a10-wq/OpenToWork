@@ -1,0 +1,271 @@
+[
+  {
+    "id": "yagi",
+    "title": "Cứu trợ bão số 3 (Yagi) · 2024",
+    "org": "Ủy ban Trung ương MTTQ Việt Nam",
+    "published": "2024-09-10",
+    "source": "https://m.mattran.org.vn/hoat-dong/thong-tin-cap-nhat-so-tai-khoan-tiep-nhan-ung-ho-dong-bao-bi-thiet-hai-do-con-bao-so-3-gay-ra-cua-ban-cuu-tro-trung-uong-56939.html",
+    "secondary": "https://baochinhphu.vn/nong-cap-nhat-so-tai-khoan-cua-trung-uong-tiep-nhan-ung-ho-dong-bao-bi-thiet-hai-do-con-bao-so-3-102240911112821924.htm",
+    "anchors": [
+      [
+        "bão Yagi",
+        "bão số 3 năm 2024",
+        "bão số 3 Yagi",
+        "bão số 3 2024"
+      ],
+      [
+        "MTTQ",
+        "Mặt trận Tổ quốc",
+        "Ban Cứu trợ Trung ương",
+        "Ban Vận động cứu trợ Trung ương"
+      ]
+    ],
+    "accounts": [
+      [
+        "Vietcombank",
+        "0011001932418"
+      ],
+      [
+        "BIDV",
+        "1200979797"
+      ],
+      [
+        "VietinBank",
+        "111602391111"
+      ]
+    ],
+    "note": "Thông báo còn công bố bí danh CT1111 của tài khoản VietinBank.",
+    "checked": "2026-12-12",
+    "organization_id": "mttq"
+  },
+  {
+    "id": "cuba",
+    "title": "65 năm nghĩa tình Việt Nam – Cuba · 2025",
+    "org": "Hội Chữ thập đỏ Việt Nam",
+    "published": "2025-08-15",
+    "end": "2025-10-16",
+    "source": "https://redcross.org.vn/hon-1253-ty-dong-ung-ho-nhan-dan-cuba.html",
+    "anchors": [
+      [
+        "Cuba",
+        "Cu Ba"
+      ],
+      [
+        "Hội Chữ thập đỏ",
+        "65 năm nghĩa tình",
+        "65 năm hữu nghị"
+      ]
+    ],
+    "accounts": [
+      [
+        "MB",
+        "2022"
+      ]
+    ],
+    "checked": "2026-12-12",
+    "organization_id": "vrc"
+  },
+  {
+    "id": "nha",
+    "title": "Quỹ xóa nhà tạm, nhà dột nát · 2024",
+    "org": "Báo Điện tử Chính phủ · Bộ Tài chính",
+    "published": "2024-09-16",
+    "source": "https://baochinhphu.vn/thong-tin-tai-khoan-tiep-nhan-ung-ho-quy-ca-nuoc-chung-tay-xoa-nha-tam-nha-dot-nat-cho-ho-ngheo-ho-can-ngheo-102240916171711537.htm",
+    "anchors": [
+      [
+        "xóa nhà tạm"
+      ],
+      [
+        "quỹ cả nước",
+        "nhà dột nát",
+        "quỹ xóa nhà tạm"
+      ]
+    ],
+    "accounts": [
+      [
+        "BIDV",
+        "9990016666"
+      ],
+      [
+        "Vietcombank",
+        "1110005678"
+      ],
+      [
+        "VietinBank",
+        "119113888888"
+      ],
+      [
+        "Agribank",
+        "1260202023759"
+      ]
+    ],
+    "checked": "2026-12-12",
+    "organization_id": "housing"
+  },
+  {
+    "id": "quake",
+    "title": "Động đất Thổ Nhĩ Kỳ và Syria · 2023",
+    "org": "Hội Chữ thập đỏ Việt Nam",
+    "published": "2023-10-31",
+    "end": "2023-05-30",
+    "source": "https://redcross.org.vn/hoi-chu-thap-do-viet-nam-trao-tang-200-000-usd-ho-tro-nguoi-dan-tho-nhi-ky-va-xy-ri-va-tiep-nhan-ung-ho-dot-2.html",
+    "anchors": [
+      [
+        "Thổ Nhĩ Kỳ",
+        "Syria",
+        "Xy ri"
+      ],
+      [
+        "động đất"
+      ],
+      [
+        "Hội Chữ thập đỏ"
+      ]
+    ],
+    "accounts": [
+      [
+        "Agribank",
+        "1240202005348"
+      ],
+      [
+        "MB",
+        "2022"
+      ]
+    ],
+    "note": "Bài ghi App Thiện nguyện 2022. Đối chiếu ngân hàng MB qua thông báo Cuba của cùng Hội. Ngày hiển thị trên web sau hạn tiếp nhận.",
+    "checked": "2026-12-12",
+    "organization_id": "vrc"
+  },
+  {
+    "id": "vaccine",
+    "title": "Quỹ vaccine phòng COVID-19 · 2021",
+    "org": "Báo Điện tử Chính phủ · Bộ Tài chính",
+    "published": "2021-05-28",
+    "source": "https://baochinhphu.vn/cong-khai-thong-tin-tai-khoan-tiep-nhan-ung-ho-quy-vaccine-phong-covid-19-102293134.htm",
+    "anchors": [
+      [
+        "quỹ vaccine",
+        "quỹ vắc xin",
+        "quỹ vắcxin"
+      ],
+      [
+        "covid"
+      ]
+    ],
+    "accounts": [
+      [
+        "BIDV",
+        "21110009116868"
+      ]
+    ],
+    "note": "Chỉ lấy tài khoản BIDV từ thông báo đầu tiên. Có thông báo mở thêm tài khoản.",
+    "secondary": "https://baochinhphu.vn/mo-them-tai-khoan-nhan-tien-ung-ho-quy-vaccine-phong-covid-19-102293696.htm",
+    "checked": "2026-12-12",
+    "organization_id": "vaccine"
+  },
+  {
+    "id": "hope",
+    "organization_id": "hope",
+    "title": "Quỹ Hy vọng · Hướng dẫn đóng góp",
+    "org": "Quỹ Hy vọng",
+    "source": "https://quyhyvong.com/ung-ho",
+    "published": null,
+    "checked": "2026-12-12",
+    "anchors": [
+      [
+        "Quỹ Hy vọng",
+        "Hope Foundation"
+      ],
+      [
+        "Ánh sáng học đường",
+        "ủng hộ",
+        "chuyển khoản",
+        "quyên góp"
+      ]
+    ],
+    "accounts": [
+      [
+        "Vietcombank",
+        "0011007300602"
+      ],
+      [
+        "TPBank",
+        "73007300602"
+      ],
+      [
+        "Techcombank",
+        "19132103682686"
+      ],
+      [
+        "Sacombank",
+        "020058823385"
+      ],
+      [
+        "MB",
+        "1304"
+      ],
+      [
+        "BIDV",
+        "4278680868"
+      ],
+      [
+        "Agribank",
+        "1500201104186"
+      ]
+    ],
+    "note": "7 tài khoản VND. Đối chiếu từng cặp ngân hàng và STK trong lựa chọn của quỹ với dữ liệu giải mã từ ảnh VietQR tương ứng. Không gồm tài khoản USD."
+  },
+  {
+    "id": "saigon",
+    "organization_id": "saigon",
+    "title": "Saigon Children’s Charity · Hướng dẫn chuyển khoản",
+    "org": "Saigon Children’s Charity CIO",
+    "source": "https://banktransfer.saigonchildren.com/transfer",
+    "published": null,
+    "checked": "2026-12-12",
+    "anchors": [
+      [
+        "Saigon Children s Charity",
+        "Saigonchildren"
+      ],
+      [
+        "chuyển khoản",
+        "ủng hộ",
+        "donation"
+      ]
+    ],
+    "accounts": [
+      [
+        "VIB",
+        "601704060507595"
+      ]
+    ],
+    "note": "Theo trang hướng dẫn VND của tổ chức."
+  },
+  {
+    "id": "unicef",
+    "organization_id": "unicef",
+    "title": "UNICEF Việt Nam · Bão Yagi",
+    "org": "UNICEF Việt Nam",
+    "source": "https://www.unicef.org/vietnam/vi/unicef-ho-tro-khan-cap-bao-yagi-viet-nam",
+    "published": null,
+    "checked": "2026-12-12",
+    "anchors": [
+      [
+        "UNICEF Việt Nam",
+        "UNICEF Viet Nam"
+      ],
+      [
+        "bão Yagi",
+        "siêu bão Yagi"
+      ]
+    ],
+    "accounts": [
+      [
+        "Standard Chartered",
+        "90154278802"
+      ]
+    ],
+    "note": "Dữ liệu tham chiếu của kênh chuyển khoản tại Việt Nam."
+  }
+]

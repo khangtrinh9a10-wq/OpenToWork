@@ -1,0 +1,260 @@
+import binascii
+import io
+import json
+import re
+import unicodedata
+from pathlib import Path
+
+import zxingcpp
+from PIL import Image, ImageOps
+
+ROOT = Path(__file__).resolve().parents[1]
+CAMPAIGNS = json.loads(
+    (ROOT / "data/curated/campaigns.json").read_text(encoding="utf8")
+)
+BANKS = {
+    "VIB": ("970441", "vib"),
+    "Standard Chartered": ("970410", "standard chartered|scvn"),
+    "MB": ("970422", "mb bank|mbbank|mb|quan doi"),
+    "Vietcombank": ("970436", "vietcombank|vietcom bank|vcb|ngoai thuong"),
+    "BIDV": ("970418", "bidv|dau tu va phat trien viet nam"),
+    "VietinBank": ("970415", "vietinbank|vietin bank|ctg|cong thuong"),
+    "Agribank": ("970405", "agribank|agri bank|nong nghiep"),
+    "Techcombank": ("970407", "techcombank|tcb"),
+    "ACB": ("970416", "acb|a chau"),
+    "VPBank": ("970432", "vpbank|vp bank"),
+    "TPBank": ("970423", "tpbank|tp bank"),
+    "Sacombank": ("970403", "sacombank|stb"),
+}
+BY_BIN = {value[0]: name for name, value in BANKS.items()}
+BANK_RE = re.compile(r"\b(?:" + "|".join(v[1] for v in BANKS.values()) + r")\b")
+NUMBER = re.compile(r"(?<!\w)(?:ct1111|[0-9](?:[. \t]*[0-9]){3,18})(?!\w)")
+LABEL = r"(?:stk|so tk|so tai khoan|tai khoan|tk|so hieu tai khoan)"
+Image.MAX_IMAGE_PIXELS = 16_000_000
+
+
+def fold(s):
+    return "".join(
+        c
+        for c in unicodedata.normalize(
+            "NFD", s.lower().replace("Đ", "d").replace("đ", "d")
+        )
+        if not unicodedata.combining(c)
+    )
+
+
+def words(s):
+    return " " + " ".join(re.findall(r"[a-z0-9]+", fold(s))) + " "
+
+
+def extract(text):
+    s = fold(text)
+    banks = [
+        (
+            m.start(),
+            m.end(),
+            next(k for k, v in BANKS.items() if re.fullmatch(v[1], m[0])),
+        )
+        for m in BANK_RE.finditer(s)
+    ]
+    result = []
+    for m in NUMBER.finditer(s):
+        left = s[max(0, m.start() - 70) : m.start()]
+        right = s[m.end() : m.end() + 30]
+        if re.search(
+            r"(?:sdt|lien he|hotline|zalo|dien thoai|nam|ngay|thang|lh)\W*$", left
+        ):
+            continue
+        if re.match(r"\s*(?:vnd|dong|d|trieu|ty|nghin|tuoi)\b", right):
+            continue
+        labeled = re.search(r"\b" + LABEL + r"\b(?:\W|la\b|so\b)*$", left)
+        neighbors = []
+        for start, end, bank in banks:
+            gap = s[end : m.start()] if end <= m.start() else s[m.end() : start]
+            if len(gap) <= 40 and re.fullmatch(
+                r"(?:\W|tai\b|ngan hang\b|nh\b|" + LABEL + r"\b)*", gap
+            ):
+                neighbors.append((len(gap), bank))
+        bank = min(neighbors)[1] if neighbors else ""
+        if labeled and not bank:
+            # A column of bank logos can interleave with the selected banking form in OCR.
+            explicit = re.search(
+                r"\bngan hang\s+("
+                + BANK_RE.pattern
+                + r")\s*(?:usd\s*)?"
+                + LABEL
+                + r"\W*$",
+                left,
+            )
+            if explicit:
+                bank = next(
+                    k for k, v in BANKS.items() if re.fullmatch(v[1], explicit[1])
+                )
+        if labeled and not bank and len(banks) == 1:
+            start, end, candidate = banks[0]
+            context = s[max(0, start - 15) : start]
+            if abs(start - m.start()) <= 100 and re.search(
+                r"(?:ngan hang|nh)\W*$", context
+            ):
+                bank = candidate
+        if not (labeled or bank or m[0] == "ct1111"):
+            continue
+        number = re.sub(r"\D", "", m[0])
+        if m[0] == "ct1111":
+            number, bank = "111602391111", bank or "VietinBank"
+        if (bank, number) not in result:
+            result.append((bank, number))
+    return result
+
+
+def tlv(raw):
+    fields = {}
+    while raw:
+        if len(raw) < 4 or not raw[:4].isdigit():
+            raise ValueError
+        tag, size = raw[:2], int(raw[2:4])
+        if tag in fields or len(raw) < 4 + size:
+            raise ValueError
+        fields[tag] = raw[4 : 4 + size]
+        raw = raw[4 + size :]
+    return fields
+
+
+def parse_qr(raw):
+    if not raw.startswith(b"000201"):
+        return None, "QR ngoài định dạng VietQR hỗ trợ."
+    if raw[-8:-4] != b"6304" or raw[-4:].upper() != b"%04X" % binascii.crc_hqx(
+        raw[:-4], 0xFFFF
+    ):
+        return None, "CRC-16 sai hoặc thiếu. Hãy kiểm tra lại ảnh QR."
+    try:
+        data = tlv(raw)
+        group = tlv(data[b"38"])
+        if group[b"00"] != b"A000000727" or group[b"02"] != b"QRIBFTTA":
+            return None, "Chỉ hỗ trợ VietQR chuyển đến số tài khoản."
+        if (
+            data[b"53"] != b"704"
+            or data[b"58"] != b"VN"
+            or data.get(b"01", b"11") not in (b"11", b"12")
+        ):
+            raise ValueError
+        info = tlv(group[b"01"])
+        bank = BY_BIN.get(info[b"00"].decode("ascii"))
+        number = info[b"01"]
+        if not bank:
+            return None, "Mã ngân hàng chưa có trong bảng BIN của bản demo."
+        if not re.fullmatch(rb"[0-9]{4,19}", number):
+            return None, "Định dạng số tài khoản QR chưa được hỗ trợ."
+        return (bank, number.decode()), ""
+    except (ValueError, KeyError):
+        return None, "Cấu trúc VietQR không hợp lệ hoặc chưa được hỗ trợ."
+
+
+def decode(image):
+    try:
+        with Image.open(io.BytesIO(image), formats=["PNG", "JPEG", "WEBP"]) as im:
+            if im.width * im.height > Image.MAX_IMAGE_PIXELS:
+                raise ValueError
+            gray = ImageOps.grayscale(im)
+            codes = zxingcpp.read_barcodes(gray, formats=zxingcpp.BarcodeFormat.QRCode)
+            if not codes:
+                codes = zxingcpp.read_barcodes(
+                    ImageOps.autocontrast(gray), formats=zxingcpp.BarcodeFormat.QRCode
+                )
+    except (OSError, ValueError, Image.DecompressionBombError, SyntaxError) as exc:
+        raise ValueError("Ảnh không hợp lệ hoặc vượt 16 triệu điểm ảnh.") from exc
+    if not codes:
+        return [], ["Không đọc được QR. Thử tải ảnh rõ hơn hoặc dán STK vào ô văn bản."]
+    accounts, warnings = [], []
+    for code in codes:
+        pair, warning = parse_qr(code.bytes)
+        if warning:
+            warnings.append(warning)
+        elif pair not in accounts:
+            accounts.append(pair)
+    return accounts, warnings
+
+
+def analyze(text, image=None, *, scanned=None, records=None, similar_id=None):
+    catalog = CAMPAIGNS if records is None else records
+    typed = extract(text)
+    qrs, warnings = (
+        scanned if scanned is not None else (decode(image) if image else ([], []))
+    )
+    norm = words(text)
+    matches = []
+    for row in catalog:
+        terms = [
+            next((t for t in group if words(t) in norm), None)
+            for group in row["anchors"]
+        ]
+        if all(terms):
+            matches.append((row, terms))
+    row, terms = matches[0] if len(matches) == 1 else (None, [])
+    if not matches and similar_id:
+        row = next((r for r in catalog if r["id"] == similar_id), None)
+        if row:
+            warnings.append(
+                "Nội dung gần giống một nguồn đã lưu. Hãy kiểm tra đúng chiến dịch."
+            )
+    if len(matches) > 1:
+        warnings.append("Có nhiều chiến dịch trong bài. Hãy tách từng chiến dịch.")
+    accounts = typed + qrs
+    if any(not bank for bank, _ in typed):
+        warnings.append(
+            "Thiếu hoặc chưa nhận diện được ngân hàng. Ghi tên ngân hàng bên cạnh STK."
+        )
+
+    def covers(r):
+        return all([b, n] in r["accounts"] for b, n in accounts)
+
+    shared = any(covers(r) for r in catalog)
+    conflict = bool(
+        typed
+        and qrs
+        and not shared
+        and any(not any(n == m and (not b or b == q) for b, n in typed) for q, m in qrs)
+    )
+    if conflict:
+        warnings.append("Tài khoản trong chữ và QR không trùng nhau.")
+    if row and any(b and [b, n] not in row["accounts"] for b, n in accounts):
+        status = "DIFFERENT"
+    elif conflict:
+        status = "CONFLICT"
+    elif not matches and not row:
+        status = "UNVERIFIED"
+    elif warnings:
+        status = "REVIEW"
+    elif row and accounts and covers(row):
+        status = "MATCH"
+    else:
+        status = "REVIEW"
+    if not accounts and not warnings:
+        warnings.append(
+            "Chưa thấy STK. Thử nhập theo mẫu “STK 0000000000 MB” hoặc tải ảnh QR."
+        )
+    bank_mismatch = bool(
+        row
+        and any(
+            bank and bank != refbank and number == refno
+            for bank, number in accounts
+            for refbank, refno in row["accounts"]
+            if [bank, number] not in row["accounts"]
+        )
+    )
+    if bank_mismatch:
+        warnings.append(
+            "Cùng số tài khoản nhưng khác mã ngân hàng (BIN) với nguồn. Tạm dừng chuyển tiền để xác minh."
+        )
+    return {
+        "status": status,
+        "campaign": row,
+        "terms": terms,
+        "text_accounts": typed,
+        "qr_accounts": qrs,
+        "bank_mismatch": bank_mismatch,
+        "warnings": warnings,
+        "references": [r["title"] for r in catalog if accounts and covers(r)]
+        if not row
+        else [],
+    }
