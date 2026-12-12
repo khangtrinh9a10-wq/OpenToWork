@@ -95,6 +95,7 @@ Backend sử dụng `spring.jpa.hibernate.ddl-auto=validate` nên **không tự 
    - Người quản lý chạy đúng thứ tự **một lần** trên DB test trống:
      ```bash
      psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f backend/database/schema.sql
+     psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f backend/database/account_requests.sql
      psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f backend/database/seed/seed.sql
      ```
    - Kiểm tra nhanh số dòng sau khi nạp (`10` dòng `official_whitelists` đang hoạt động và `4` dòng `verified_campaigns` cho bộ seed demo mà `python app.py --smoke` yêu cầu):
@@ -102,6 +103,8 @@ Backend sử dụng `spring.jpa.hibernate.ddl-auto=validate` nên **không tự 
      SELECT count(*) AS active_whitelists FROM public.official_whitelists WHERE is_active = true;
      SELECT count(*) AS campaigns FROM public.verified_campaigns;
      ```
+
+**Đề nghị thêm tài khoản.** Với DB đã có schema, quản trị viên chạy riêng [account_requests.sql](backend/database/account_requests.sql) một lần. Không nạp lại seed. Nút ở trang kiểm tra và danh mục chỉ gửi hồ sơ chờ duyệt. Máy được cấp quyền DB chạy `.venv\Scripts\python.exe backend/database/review_accounts.py` để duyệt. Xem [quy trình kiểm tra nguồn và bảo trợ](backend/database/ACCOUNT_REVIEW.md).
 
 | Biến môi trường | Bắt buộc? | Giá trị mẫu / Ý nghĩa |
 |---|---|---|

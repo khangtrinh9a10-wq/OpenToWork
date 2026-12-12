@@ -358,3 +358,27 @@ export async function submitCommunityReport(
 
   return handleApiResponse(res, ReportResponseDtoSchema);
 }
+
+export async function fetchRequestBanks() {
+  return fetchGetWithSingleRetry(
+    "/api/v1/account-requests/banks",
+    z.array(z.object({ bin: z.string().regex(/^\d{6}$/), name: z.string() })).min(1)
+  );
+}
+
+export async function submitAccountRequest(payload: {
+  applicant_type: "PERSONAL" | "ORGANIZATION";
+  organization_name: string;
+  account_holder: string;
+  bank_bin: string;
+  account_number: string;
+  source_url: string;
+  publication_consent: boolean;
+}) {
+  const res = await fetchWithTimeout(`${getApiBaseUrl()}/api/v1/account-requests`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Accept: "application/json" },
+    body: JSON.stringify(payload),
+  });
+  return handleApiResponse(res, z.object({ status: z.literal("PENDING"), message: z.string() }));
+}

@@ -297,6 +297,17 @@ public class CampaignCacheService {
         return current;
     }
 
+    // Approvals happen outside the web process. Keep the last complete snapshot
+    // on a transient database error and never refresh in the scan request path.
+    @org.springframework.scheduling.annotation.Scheduled(initialDelay = 60000, fixedDelay = 60000)
+    public void refreshDirectory() {
+        try {
+            reload();
+        } catch (org.springframework.dao.DataAccessException ex) {
+            log.warn("Directory refresh unavailable; retaining previous snapshot.");
+        }
+    }
+
     public CacheSnapshot reload() {
         List<OfficialWhitelist> whitelists = List.copyOf(
                 whitelistRepository.findByIsActiveTrueOrderByOrganizationNameAsc());

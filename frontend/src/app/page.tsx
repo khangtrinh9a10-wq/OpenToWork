@@ -3,6 +3,7 @@
 import { useRef, useState } from "react";
 import { AlertCircle, Loader2, RefreshCw } from "lucide-react";
 import { AppHeader } from "@/components/AppHeader";
+import { AccountRequestButton } from "@/components/AccountRequestButton";
 import { useObservability } from "@/components/ObservabilityProvider";
 import { ReportModal } from "@/components/ReportModal";
 import { ResultCard } from "@/components/ResultCard";
@@ -216,6 +217,8 @@ export default function HomePage() {
             với danh sách công bố chính thống.
           </p>
         </div>
+
+        <AccountRequestButton />
 
         <ScanForm
           text={text}

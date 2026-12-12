@@ -9,6 +9,7 @@ import {
   Search,
 } from "lucide-react";
 import { AppHeader } from "@/components/AppHeader";
+import { AccountRequestButton } from "@/components/AccountRequestButton";
 import {
   ApiClientError,
   fetchCampaigns,
@@ -75,6 +76,8 @@ export default function DirectoryPage() {
             Tra cứu trực tiếp số tài khoản niêm yết của các tổ chức lớn và các chiến dịch thiện nguyện đã được xác minh nguồn gốc.
           </p>
         </div>
+
+        <AccountRequestButton />
 
         {/* Thanh tìm kiếm + chuyển tab */}
         <div className="space-y-3 rounded-2xl border border-[#1f1b16]/10 bg-[#fdfbf7] p-4 sm:p-5">
