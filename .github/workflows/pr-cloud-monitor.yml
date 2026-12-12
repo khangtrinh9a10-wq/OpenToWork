@@ -1,0 +1,279 @@
+name: PR Cloud Monitor
+
+on:
+  schedule:
+    - cron: "*/5 * * * *"
+  pull_request:
+    branches:
+      - master
+  workflow_dispatch:
+
+concurrency:
+  group: pr-cloud-monitor-${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  pr-safety-check:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Check forbidden files and secret leaks
+        shell: python3 {0}
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          import os
+          import re
+          import subprocess
+          import sys
+
+          base = os.environ["BASE_SHA"]
+          head = os.environ["HEAD_SHA"]
+
+          files = subprocess.check_output(
+              ["git", "diff", "--name-only", f"{base}...{head}"],
+              text=True,
+          ).splitlines()
+
+          forbidden_re = re.compile(
+              r"(^|/)(?:\.env(?:\.(?!example$).*)?|HANDOFF\.md|\.venv(/|$)|.*\.sqlite3.*)"
+          )
+          bad_files = [f for f in files if forbidden_re.search(f)]
+          if bad_files:
+              print("Forbidden files in PR:", bad_files)
+              sys.exit(1)
+
+          diff = subprocess.check_output(
+              ["git", "diff", f"{base}...{head}"],
+              text=True,
+              errors="ignore",
+          )
+          added_lines = [
+              line[1:]
+              for line in diff.splitlines()
+              if line.startswith("+") and not line.startswith("+++")
+          ]
+          secret_patterns = [
+              re.compile(r"GEMINI_API_KEY\s*=\s*(?!test-)(?!<)[^\s\"']{10,}"),
+              re.compile(r"postgresql://[^<\s:]+:[^<\s@]{4,}@"),
+              re.compile(r"\bAIza[0-9A-Za-z_-]{20,}\b"),
+              re.compile(r"\bAQ\.[A-Za-z0-9_-]{20,}\b"),
+              re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----"),
+          ]
+          hits = []
+          for line in added_lines:
+              for pat in secret_patterns:
+                  if pat.search(line):
+                      hits.append(pat.pattern)
+          if hits:
+              print("Potential secret leak detected in PR diff:", set(hits))
+              sys.exit(1)
+
+          print(f"Safety check passed for {len(files)} changed file(s).")
+
+  monitor-and-merge:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Checkout master
+        uses: actions/checkout@v4
+        with:
+          ref: master
+          fetch-depth: 0
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Review, resolve trivial whitespace conflicts, and auto-merge PRs
+        shell: python3 {0}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+        run: |
+          import json
+          import os
+          import re
+          import subprocess
+          import time
+
+          REPO = os.environ["REPO"]
+          FORBIDDEN_RE = re.compile(
+              r"(^|/)(?:\.env(?:\.(?!example$).*)?|HANDOFF\.md|\.venv(/|$)|.*\.sqlite3.*)"
+          )
+          SECRET_PATTERNS = [
+              re.compile(r"GEMINI_API_KEY\s*=\s*(?!test-)(?!<)[^\s\"']{10,}"),
+              re.compile(r"postgresql://[^<\s:]+:[^<\s@]{4,}@"),
+              re.compile(r"\bAIza[0-9A-Za-z_-]{20,}\b"),
+              re.compile(r"\bAQ\.[A-Za-z0-9_-]{20,}\b"),
+              re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----"),
+          ]
+
+          def run(cmd, check=True):
+              return subprocess.run(
+                  cmd,
+                  text=True,
+                  capture_output=True,
+                  check=check,
+              )
+
+          def post_once(pr_num, marker, body):
+              existing = run(
+                  ["gh", "pr", "view", str(pr_num), "--repo", REPO, "--json", "comments"],
+                  check=False,
+              )
+              if existing.returncode == 0:
+                  comments = json.loads(existing.stdout).get("comments", [])
+                  if any(marker in (c.get("body") or "") for c in comments):
+                      return
+              run(
+                  ["gh", "pr", "comment", str(pr_num), "--repo", REPO, "--body", f"{marker}\n{body}"],
+                  check=False,
+              )
+
+          def check_pr_safety(pr_num):
+              files_res = run(
+                  ["gh", "pr", "view", str(pr_num), "--repo", REPO, "--json", "files"]
+              )
+              files = [f["path"] for f in json.loads(files_res.stdout).get("files", [])]
+              bad = [f for f in files if FORBIDDEN_RE.search(f)]
+              if bad:
+                  return f"Phát hiện tệp không được phép commit: {', '.join(bad)}"
+
+              diff_res = run(["gh", "pr", "diff", str(pr_num), "--repo", REPO])
+              for line in diff_res.stdout.splitlines():
+                  if line.startswith("+") and not line.startswith("+++"):
+                      content = line[1:]
+                      for pat in SECRET_PATTERNS:
+                          if pat.search(content):
+                              return f"Phát hiện dấu hiệu rò rỉ khóa/mật khẩu khớp mẫu `{pat.pattern}`"
+              return None
+
+          def refresh_mergeable(pr_num):
+              for _ in range(3):
+                  res = run(
+                      [
+                          "gh",
+                          "pr",
+                          "view",
+                          str(pr_num),
+                          "--repo",
+                          REPO,
+                          "--json",
+                          "mergeable,mergeStateStatus",
+                      ]
+                  )
+                  info = json.loads(res.stdout)
+                  if info.get("mergeable") != "UNKNOWN":
+                      return info.get("mergeable")
+                  time.sleep(3)
+              return "UNKNOWN"
+
+          prs_raw = run(
+              [
+                  "gh",
+                  "pr",
+                  "list",
+                  "--repo",
+                  REPO,
+                  "--state",
+                  "open",
+                  "--base",
+                  "master",
+                  "--json",
+                  "number,title,headRefName,baseRefName,isDraft,mergeable,mergeStateStatus,isCrossRepository",
+              ]
+          ).stdout
+          prs = json.loads(prs_raw)
+          if not prs:
+              print("No open pull requests targeting master.")
+              raise SystemExit(0)
+
+          run(["git", "config", "user.name", "github-actions[bot]"])
+          run(["git", "config", "user.email", "41898282+github-actions[bot]@users.noreply.github.com"])
+
+          for pr in prs:
+              num = pr["number"]
+              head = pr["headRefName"]
+              if pr.get("isDraft") or pr.get("isCrossRepository"):
+                  print(f"Skipping PR #{num} (draft or cross-repository).")
+                  continue
+
+              safety_err = check_pr_safety(num)
+              if safety_err:
+                  print(f"PR #{num} failed safety check: {safety_err}")
+                  post_once(
+                      num,
+                      "<!-- pr-cloud-monitor:secret -->",
+                      f"**PR Cloud Monitor** đã tạm dừng merge PR #{num}: {safety_err}. Vui lòng gỡ tệp/khóa nhạy cảm và push lại.",
+                  )
+                  continue
+
+              mergeable = pr.get("mergeable")
+              if mergeable == "UNKNOWN":
+                  mergeable = refresh_mergeable(num)
+
+              if mergeable == "CONFLICTING":
+                  run(["git", "fetch", "origin", "master", head])
+                  run(["git", "checkout", "-B", head, f"origin/{head}"])
+                  merge_res = run(
+                      ["git", "merge", "origin/master", "--no-edit", "-X", "ignore-space-change"],
+                      check=False,
+                  )
+                  if merge_res.returncode == 0:
+                      push_res = run(["git", "push", "origin", f"HEAD:{head}"], check=False)
+                      run(["git", "checkout", "master"])
+                      if push_res.returncode != 0:
+                          print(f"PR #{num}: failed to push resolved branch: {push_res.stderr}")
+                          continue
+                      time.sleep(3)
+                      mergeable = refresh_mergeable(num)
+                  else:
+                      conf_res = run(
+                          ["git", "diff", "--name-only", "--diff-filter=U"],
+                          check=False,
+                      )
+                      conflicted = [line.strip() for line in conf_res.stdout.splitlines() if line.strip()]
+                      run(["git", "merge", "--abort"], check=False)
+                      run(["git", "checkout", "master"])
+                      file_list = "\n".join(f"- `{f}`" for f in conflicted) or "- (không xác định)"
+                      post_once(
+                          num,
+                          "<!-- pr-cloud-monitor:conflict -->",
+                          "**PR Cloud Monitor** phát hiện conflict nội dung cần giữ nguyên logic nên **không tự ghi đè**:\n"
+                          f"{file_list}\n\n"
+                          "Vui lòng xử lý thủ công hoặc báo trưởng nhóm kiểm tra.",
+                      )
+                      print(f"PR #{num} has non-whitespace conflicts: {conflicted}")
+                      continue
+
+              if mergeable == "MERGEABLE":
+                  m_res = run(
+                      [
+                          "gh",
+                          "pr",
+                          "merge",
+                          str(num),
+                          "--repo",
+                          REPO,
+                          "--merge",
+                          "--body",
+                          "Auto-merged by GitHub Actions PR Cloud Monitor after passing safety & conflict checks.",
+                      ],
+                      check=False,
+                  )
+                  if m_res.returncode == 0:
+                      print(f"Successfully merged PR #{num}.")
+                  else:
+                      print(f"Failed to merge PR #{num}: {m_res.stderr}")
+              else:
+                  print(f"PR #{num} not mergeable yet (state={mergeable}).")
