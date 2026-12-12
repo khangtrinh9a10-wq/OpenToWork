@@ -4,6 +4,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyList;
+import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -83,7 +84,7 @@ class PolicyEngineAndMatcherTest {
         when(cacheService.getSnapshot()).thenReturn(snapshot);
         when(reportedCloneRepository.findByNormalizedStkInAndReviewStatus(anyList(), anyString()))
                 .thenReturn(List.of());
-        when(reportedCloneRepository.countDistinctReportersByStk(anyString())).thenReturn(0L);
+        when(reportedCloneRepository.findCommunityFlaggedStks(anyList(), anyLong())).thenReturn(List.of());
 
         policyEngineService = new PolicyEngineService(
                 aiWorkerClient,
@@ -300,7 +301,8 @@ class PolicyEngineAndMatcherTest {
         assertThat(impersonation.riskStatus()).isEqualTo(RiskStatus.HIGH_RISK);
         assertThat(impersonation.flags()).contains(FlagCode.ORG_IMPERSONATION);
 
-        when(reportedCloneRepository.countDistinctReportersByStk("6666777788")).thenReturn(3L);
+        when(reportedCloneRepository.findCommunityFlaggedStks(anyList(), anyLong()))
+                .thenReturn(List.of("6666777788"));
         when(aiWorkerClient.extract(any(), any(), anyList())).thenReturn(new ExtractResponse(
                 List.of(),
                 List.of(new TextStkDto("970422", "MB Bank", "6666777788")),
@@ -314,5 +316,23 @@ class PolicyEngineAndMatcherTest {
                 "Xin giúp đỡ hoàn cảnh khó khăn STK 6666777788", null, List.of(), false);
         assertThat(community.riskStatus()).isEqualTo(RiskStatus.SUSPICIOUS);
         assertThat(community.flags()).contains(FlagCode.COMMUNITY_FLAGGED);
+    }
+
+    @Test
+    void addsOcrFallbackFlagWhenPass1WorkerExtractsOcrText() {
+        MockMultipartFile img = new MockMultipartFile("images", "shot.png", "image/png", new byte[] {1, 2, 3});
+        when(aiWorkerClient.extract(any(), any(), anyList())).thenReturn(new ExtractResponse(
+                List.of(),
+                List.of(new TextStkDto("970436", "Vietcombank", "0011001932418")),
+                "ung ho mttq",
+                List.of("ung ho"),
+                List.of(),
+                "Ủng hộ MTTQ 0011001932418",
+                List.of()));
+
+        ScanVerifyResponse res = policyEngineService.verify(null, null, List.of(img), true);
+
+        assertThat(res.riskStatus()).isEqualTo(RiskStatus.VERIFIED_OFFICIAL);
+        assertThat(res.flags()).contains(FlagCode.OCR_FALLBACK_USED);
     }
 }

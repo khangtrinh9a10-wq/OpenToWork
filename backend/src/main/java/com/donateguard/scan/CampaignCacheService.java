@@ -5,7 +5,6 @@ import com.donateguard.campaign.VerifiedCampaign;
 import com.donateguard.campaign.VerifiedCampaignRepository;
 import com.donateguard.whitelist.OfficialWhitelist;
 import com.donateguard.whitelist.OfficialWhitelistRepository;
-import java.time.OffsetDateTime;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -18,7 +17,6 @@ import lombok.extern.slf4j.Slf4j;
 import org.springframework.boot.context.event.ApplicationReadyEvent;
 import org.springframework.context.event.EventListener;
 import org.springframework.stereotype.Service;
-import tools.jackson.databind.json.JsonMapper;
 
 @Slf4j
 @Service
@@ -27,7 +25,6 @@ public class CampaignCacheService {
 
     private final VerifiedCampaignRepository campaignRepository;
     private final OfficialWhitelistRepository whitelistRepository;
-    private final JsonMapper jsonMapper;
     private final AtomicReference<CacheSnapshot> snapshotRef = new AtomicReference<>();
 
     public record IndexedCampaign(
@@ -54,18 +51,6 @@ public class CampaignCacheService {
             }
             for (IndexedCampaign ic : campaigns) {
                 if (campaignHasAccount(ic.campaign(), bankBin, normalizedStk)) {
-                    return true;
-                }
-            }
-            return false;
-        }
-
-        public boolean matchesWhitelistOnly(String bankBin, String normalizedStk) {
-            if (normalizedStk == null || normalizedStk.isBlank()) {
-                return false;
-            }
-            for (OfficialWhitelist w : whitelists) {
-                if (accountEquals(bankBin, normalizedStk, w.getBankBin(), w.getNormalizedStk())) {
                     return true;
                 }
             }
@@ -130,59 +115,12 @@ public class CampaignCacheService {
     public CacheSnapshot reload() {
         List<OfficialWhitelist> whitelists = List.copyOf(
                 whitelistRepository.findByIsActiveTrueOrderByOrganizationNameAsc());
-        List<VerifiedCampaign> campaigns = loadCampaignRows();
+        List<VerifiedCampaign> campaigns = campaignRepository.findAll();
         CacheSnapshot built = buildSnapshot(whitelists, campaigns);
         snapshotRef.set(built);
         log.info("Loaded DonateGuard RAM cache: {} whitelists, {} campaigns",
                 whitelists.size(), campaigns.size());
         return built;
-    }
-
-    /**
-     * Loads campaign rows via a native projection instead of entity hydration on purpose:
-     * application Jackson uses SNAKE_CASE while Hibernate's JSON mapper does not, so hydrating
-     * the jsonb {@code verified_accounts} column as an entity would fail to deserialize it.
-     */
-    private List<VerifiedCampaign> loadCampaignRows() {
-        List<VerifiedCampaign> campaigns = new ArrayList<>();
-        for (Object[] row : campaignRepository.findCacheRows()) {
-            campaigns.add(VerifiedCampaign.builder()
-                    .id(toLong(row[0]))
-                    .campaignCode((String) row[1])
-                    .title((String) row[2])
-                    .normalizedContent((String) row[3])
-                    .sourceName((String) row[4])
-                    .sourceUrl((String) row[5])
-                    .status((String) row[6])
-                    .verifiedAt(toOffsetDateTime(row[7]))
-                    .imagePhashes(toHashList(row[8]))
-                    .imageDhashes(toHashList(row[9]))
-                    .build());
-        }
-        return campaigns;
-    }
-
-    private static Long toLong(Object value) {
-        return value == null ? null : ((Number) value).longValue();
-    }
-
-    private static OffsetDateTime toOffsetDateTime(Object value) {
-        if (value instanceof OffsetDateTime odt) {
-            return odt;
-        }
-        if (value == null) {
-            return null;
-        }
-        return OffsetDateTime.parse(value.toString());
-    }
-
-    private List<String> toHashList(Object value) {
-        if (value == null) {
-            return new ArrayList<>();
-        }
-        List<String> hashes = jsonMapper.readValue(
-                value.toString(), jsonMapper.getTypeFactory().constructCollectionType(List.class, String.class));
-        return new ArrayList<>(hashes);
     }
 
     static CacheSnapshot buildSnapshot(List<OfficialWhitelist> whitelists, List<VerifiedCampaign> campaigns) {

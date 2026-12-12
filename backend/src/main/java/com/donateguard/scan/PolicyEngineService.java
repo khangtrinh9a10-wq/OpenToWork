@@ -43,6 +43,8 @@ public class PolicyEngineService {
 
     private static final int MAX_IMAGES = 3;
     private static final long MAX_IMAGE_BYTES = 5L * 1024 * 1024;
+    private static final int MAX_TEXT_LENGTH = 12_000;
+    private static final int MAX_QR_PAYLOAD_LENGTH = 4_096;
     private static final int COMMUNITY_FLAG_THRESHOLD = 3;
     private static final int AUDIT_SNIPPET_MAX_LEN = 500;
     private static final Set<String> ALLOWED_IMAGE_TYPES = Set.of("image/jpeg", "image/jpg", "image/png", "image/webp");
@@ -80,6 +82,9 @@ public class PolicyEngineService {
         ExtractResponse extract = aiWorkerClient.extract(text, qrRawPayload, validImages);
         String workingText = combineText(text, extract.ocrExtractedText());
         Evaluation eval = evaluateDeterministic(snapshot, extract, workingText);
+        if (extract.ocrExtractedText() != null && !extract.ocrExtractedText().isBlank()) {
+            eval.flags().add(FlagCode.OCR_FALLBACK_USED);
+        }
         int layer1LatencyMs = elapsedMs(startNanos);
 
         AiStatus aiStatus;
@@ -347,14 +352,8 @@ public class PolicyEngineService {
         if (accounts.isEmpty()) {
             return false;
         }
-        Set<String> seen = new LinkedHashSet<>();
-        for (ExtractedAccountDto acc : accounts) {
-            if (seen.add(acc.normalizedStk())
-                    && reportedCloneRepository.countDistinctReportersByStk(acc.normalizedStk()) >= COMMUNITY_FLAG_THRESHOLD) {
-                return true;
-            }
-        }
-        return false;
+        List<String> stks = accounts.stream().map(ExtractedAccountDto::normalizedStk).distinct().toList();
+        return !reportedCloneRepository.findCommunityFlaggedStks(stks, COMMUNITY_FLAG_THRESHOLD).isEmpty();
     }
 
     private ScanVerifyResponse buildResponse(
@@ -483,6 +482,14 @@ public class PolicyEngineService {
         if (!hasText && !hasQr && validImages.isEmpty()) {
             throw new AppException(HttpStatus.BAD_REQUEST, "INVALID_INPUT",
                     "Vui lòng nhập văn bản, mã QR hoặc tải lên ít nhất 1 hình ảnh.");
+        }
+        if (hasText && text.length() > MAX_TEXT_LENGTH) {
+            throw new AppException(HttpStatus.BAD_REQUEST, "INVALID_INPUT",
+                    "Nội dung văn bản vượt quá giới hạn 12.000 ký tự.");
+        }
+        if (hasQr && qrRawPayload.length() > MAX_QR_PAYLOAD_LENGTH) {
+            throw new AppException(HttpStatus.BAD_REQUEST, "INVALID_INPUT",
+                    "Chuỗi mã QR vượt quá giới hạn 4.096 ký tự.");
         }
         if (validImages.size() > MAX_IMAGES) {
             throw new AppException(HttpStatus.BAD_REQUEST, "TOO_MANY_IMAGES",
