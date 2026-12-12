@@ -82,9 +82,26 @@ Từ thư mục `ai/`:
 .\.venv\Scripts\python.exe -m pytest -q
 ```
 
-### Backend & Frontend
+### Bước 5: Cài đặt & chạy Frontend (`frontend/`, Node.js >= 20)
+Từ thư mục `frontend/`:
+```powershell
+if (-not (Test-Path .env.local)) { Copy-Item .env.example .env.local }
+npm ci
+npm run dev
+```
+Mở trình duyệt tới: **http://localhost:3000**
+
+- **Biến môi trường (`frontend/.env.local`):** `NEXT_PUBLIC_API_BASE_URL` (mặc định `http://localhost:8080`, deploy Vercel trỏ về HTTPS Railway của Backend) và `INTERNAL_API_BASE_URL` (tùy chọn trong Docker, tự fallback về `NEXT_PUBLIC_API_BASE_URL`).
+- **Kiểm thử & build Frontend:**
+  ```powershell
+  npm run typecheck
+  npm run build
+  ```
+- **Thư viện Frontend:** Khóa chuẩn tại `frontend/package.json` & `frontend/package-lock.json` (kèm bản liệt kê text tham chiếu tại `frontend/requirements.txt`).
+- **Các tuyến chính & ràng buộc hiển thị:** `/` (kiểm tra văn bản ≤ 12.000 ký tự, ≤ 3 ảnh ≤ 5MB, quét QR camera + 4 mẫu thử gọi API thật), `/directory` (tra cứu tài khoản tổ chức & chiến dịch `ACTIVE`/`CLOSED`), `/share-target` (Android PWA Web Share Target qua `public/sw.js`). Luôn giữ số `0` đầu cho `normalized_stk`, hiển thị rõ `warnings`, OCR, `limitation_note`, và không hiển thị `"An toàn 100%"` (chi tiết tại [CONTRACT.md](CONTRACT.md)).
+
+### Backend
 - `backend/`: đang được Hào triển khai trong `backend/` (xem hợp đồng gọi AI Worker tại [CONTRACT.md](CONTRACT.md)).
-- `frontend/`: đang được Huy triển khai trong `frontend/` (xem hướng dẫn hiển thị trường và cảnh báo tại [CONTRACT.md](CONTRACT.md)).
 
 ---
 

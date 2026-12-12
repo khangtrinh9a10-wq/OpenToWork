@@ -1,0 +1,19 @@
+# DonateGuard VN — Frontend Requirements (Next.js / Node.js)
+# Nguồn cài đặt chuẩn là package.json & package-lock.json (chạy: npm ci)
+# Môi trường yêu cầu: Node.js >= 20.x, npm >= 10.x
+
+# Runtime dependencies (phiên bản khóa trong package-lock.json)
+next==15.5.29
+react==19.3.1
+react-dom==19.3.1
+zod==3.25.76
+lucide-react==0.469.0
+html5-qrcode==2.3.9
+clsx==2.1.1
+tailwind-merge==2.6.2
+
+# Dev & Build dependencies
+tailwindcss==3.4.19
+typescript==5.9.3
+postcss==8.5.35
+autoprefixer==10.7.1
