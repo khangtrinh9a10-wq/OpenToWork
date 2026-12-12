@@ -48,9 +48,13 @@ public class PolicyEngineService {
     private static final int COMMUNITY_FLAG_THRESHOLD = 3;
     private static final int AUDIT_SNIPPET_MAX_LEN = 500;
     private static final Set<String> ALLOWED_IMAGE_TYPES = Set.of("image/jpeg", "image/jpg", "image/png", "image/webp");
-    private static final List<String> PROTECTED_ORG_KEYWORDS = List.of(
-            "mttq", "mat tran to quoc", "ban cuu tro trung uong", "ban van dong cuu tro",
-            "hoi chu thap do", "chu thap do viet nam");
+    private static final Map<String, String> PROTECTED_ORG_KEYWORD_TO_ID = Map.of(
+            "mttq", "MTTQ_VN",
+            "mat tran to quoc", "MTTQ_VN",
+            "ban cuu tro trung uong", "MTTQ_VN",
+            "ban van dong cuu tro", "MTTQ_VN",
+            "hoi chu thap do", "REDCROSS_VN",
+            "chu thap do viet nam", "REDCROSS_VN");
     private static final List<String> SOLICITATION_KEYWORDS = List.of(
             "stk", "so tai khoan", "chuyen khoan", "ung ho", "quyen gop", "dong gop", "tai tro", "tiep nhan");
 
@@ -64,6 +68,7 @@ public class PolicyEngineService {
     record Evaluation(
             RiskStatus riskStatus,
             Set<FlagCode> flags,
+            List<String> warnings,
             MatchResult match,
             List<ExtractedAccountDto> extractedAccounts,
             List<SuspectAccountDto> suspectAccounts) {}
@@ -74,14 +79,16 @@ public class PolicyEngineService {
             List<MultipartFile> images,
             boolean enableAi) {
         List<MultipartFile> validImages = validateInputs(text, qrRawPayload, images);
+        boolean hasUserTypedText = text != null && !text.isBlank();
+        boolean hasImages = !validImages.isEmpty();
 
         long startNanos = System.nanoTime();
         CacheSnapshot snapshot = cacheService.getSnapshot();
 
-        // Pass 1: Deterministic extraction & matching (0% LLM)
+        // Pass 1: Deterministic extraction & matching (0% LLM; always run OCR when images exist)
         ExtractResponse extract = aiWorkerClient.extract(text, qrRawPayload, validImages);
         String workingText = combineText(text, extract.ocrExtractedText());
-        Evaluation eval = evaluateDeterministic(snapshot, extract, workingText);
+        Evaluation eval = evaluateDeterministic(snapshot, extract, workingText, hasUserTypedText, hasImages);
         if (extract.ocrExtractedText() != null && !extract.ocrExtractedText().isBlank()) {
             eval.flags().add(FlagCode.OCR_FALLBACK_USED);
         }
@@ -98,37 +105,18 @@ public class PolicyEngineService {
         } else if (!enableAi) {
             aiStatus = AiStatus.DISABLED;
         } else {
-            boolean needOcr = !validImages.isEmpty()
-                    && (workingText == null || workingText.trim().length() < 30);
             boolean hasTextForAi = workingText != null && !workingText.isBlank();
-            boolean shouldCallPass2 = needOcr || (eval.riskStatus() == RiskStatus.UNVERIFIED && hasTextForAi);
+            boolean shouldCallPass2 = eval.riskStatus() == RiskStatus.UNVERIFIED && hasTextForAi;
 
             if (!shouldCallPass2) {
                 aiStatus = AiStatus.SKIPPED_DETERMINISTIC_HIT;
             } else {
-                // Redact PII before sending text to Gemini Layer 2
+                // Redact PII before sending text to Gemini Layer 2 (Pass 1 already ran OCR when images exist)
                 String redacted = piiRedactionService.redact(workingText);
-                AnalyzeAiResponse aiRes = aiWorkerClient.analyzeAi(redacted, needOcr, validImages);
+                AnalyzeAiResponse aiRes = aiWorkerClient.analyzeAi(redacted, false, List.of());
                 aiStatus = aiRes.resolvedStatus();
                 retryable = (aiStatus == AiStatus.UNAVAILABLE);
                 contextReasoning = aiRes.resolvedReasoning();
-
-                if (aiRes.ocrExtractedText() != null && !aiRes.ocrExtractedText().isBlank()
-                        && (ocrText == null || ocrText.isBlank())) {
-                    ocrText = aiRes.ocrExtractedText();
-                    workingText = combineText(workingText, ocrText);
-                    // Re-run deterministic Pass 1 on OCR text only; keep Layer 1 if worker fails
-                    try {
-                        ExtractResponse ocrExtract = aiWorkerClient.extract(workingText, null, List.of());
-                        ExtractResponse mergedExtract = mergeExtracts(extract, ocrExtract);
-                        eval = evaluateDeterministic(snapshot, mergedExtract, workingText);
-                        eval.flags().add(FlagCode.OCR_FALLBACK_USED);
-                    } catch (AppException ex) {
-                        log.warn("Pass 2 OCR re-extract failed, keeping Layer 1: {}", ex.getErrorCode());
-                        aiStatus = AiStatus.UNAVAILABLE;
-                        retryable = true;
-                    }
-                }
 
                 // Hard rule: Layer 2 may NEVER upgrade to HIGH_RISK_ACCOUNT_SWAP or VERIFIED_OFFICIAL
                 if (aiStatus == AiStatus.COMPLETED
@@ -139,6 +127,7 @@ public class PolicyEngineService {
                     eval = new Evaluation(
                             RiskStatus.SUSPICIOUS,
                             updatedFlags,
+                            eval.warnings(),
                             eval.match(),
                             eval.extractedAccounts(),
                             eval.suspectAccounts());
@@ -172,15 +161,26 @@ public class PolicyEngineService {
     }
 
     Evaluation evaluateDeterministic(CacheSnapshot snapshot, ExtractResponse extract, String rawText) {
+        return evaluateDeterministic(snapshot, extract, rawText, rawText != null && !rawText.isBlank(), false);
+    }
+
+    Evaluation evaluateDeterministic(
+            CacheSnapshot snapshot,
+            ExtractResponse extract,
+            String rawText,
+            boolean hasUserTypedText,
+            boolean hasImages) {
         Set<FlagCode> flags = new LinkedHashSet<>();
 
         List<ExtractedAccountDto> qrAccounts = new ArrayList<>();
         List<ExtractedAccountDto> textAccounts = new ArrayList<>();
-        boolean hasInvalidQrCrc = false;
+        boolean hasInvalidQrCrc = hasInvalidQrCrcWarning(extract.safeWarnings());
 
         for (QrResultDto qr : extract.safeQrResults()) {
             if (Boolean.FALSE.equals(qr.crcValid())) {
                 hasInvalidQrCrc = true;
+                // Do NOT expose corrupted-CRC QR accounts in extractedAccounts
+                continue;
             }
             String stk = piiRedactionService.normalizeStk(qr.normalizedStk());
             if (!stk.isEmpty()) {
@@ -192,6 +192,8 @@ public class PolicyEngineService {
         if (hasInvalidQrCrc) {
             flags.add(FlagCode.QR_CRC_INVALID);
         }
+
+        boolean hasOcrError = hasImages && hasOcrUnavailableWarning(extract.safeWarnings());
 
         for (TextStkDto txt : extract.safeTextStks()) {
             String stk = piiRedactionService.normalizeStk(txt.normalizedStk());
@@ -222,16 +224,18 @@ public class PolicyEngineService {
             }
             if (!suspectAccounts.isEmpty()) {
                 flags.add(FlagCode.ACCOUNT_SWAP_DETECTED);
-                if (hasQrTextMismatch(snapshot, textAccounts, qrAccounts)) {
+                if (hasQrTextMismatch(snapshot, textAccounts, qrAccounts, hasUserTypedText)) {
                     flags.add(FlagCode.QR_TEXT_ACCOUNT_MISMATCH);
                 }
-                return new Evaluation(RiskStatus.HIGH_RISK_ACCOUNT_SWAP, flags, match, allAccounts, suspectAccounts);
+                List<String> warnings = filterWarnings(extract.safeWarnings(), RiskStatus.HIGH_RISK_ACCOUNT_SWAP);
+                return new Evaluation(
+                        RiskStatus.HIGH_RISK_ACCOUNT_SWAP, flags, warnings, match, allAccounts, suspectAccounts);
             }
         }
 
         // 2. HIGH_RISK: QR/Text mismatch OR Org impersonation OR Confirmed scam STK
         boolean highRisk = false;
-        if (hasQrTextMismatch(snapshot, textAccounts, qrAccounts)) {
+        if (hasQrTextMismatch(snapshot, textAccounts, qrAccounts, hasUserTypedText)) {
             flags.add(FlagCode.QR_TEXT_ACCOUNT_MISMATCH);
             highRisk = true;
         }
@@ -240,12 +244,17 @@ public class PolicyEngineService {
                 extract.normalizedText() != null && !extract.normalizedText().isBlank()
                         ? extract.normalizedText()
                         : rawText);
-        boolean mentionsProtectedOrg = containsAny(normalizedText, PROTECTED_ORG_KEYWORDS);
+        Set<String> mentionedProtectedOrgIds = findMentionedProtectedOrgIds(normalizedText);
+        boolean mentionsProtectedOrg = !mentionedProtectedOrgIds.isEmpty();
         boolean hasSolicitation = containsAny(normalizedText, SOLICITATION_KEYWORDS);
         boolean hasUnwhitelistedAccount = allAccounts.stream()
                 .anyMatch(acc -> !snapshot.matchesOfficialAccount(acc.bankBin(), acc.normalizedStk()));
+        boolean hasVerifiedAccountForMentionedOrg = allAccounts.stream().anyMatch(acc ->
+                snapshot.findOrganizationIds(acc.bankBin(), acc.normalizedStk()).stream()
+                        .anyMatch(mentionedProtectedOrgIds::contains));
 
-        if (mentionsProtectedOrg && hasSolicitation && !allAccounts.isEmpty() && hasUnwhitelistedAccount) {
+        if (mentionsProtectedOrg && hasSolicitation && !allAccounts.isEmpty()
+                && hasUnwhitelistedAccount && !hasVerifiedAccountForMentionedOrg) {
             flags.add(FlagCode.ORG_IMPERSONATION);
             highRisk = true;
         }
@@ -256,21 +265,24 @@ public class PolicyEngineService {
         }
 
         if (highRisk) {
-            return new Evaluation(RiskStatus.HIGH_RISK, flags, match, allAccounts, suspectAccounts);
+            List<String> warnings = filterWarnings(extract.safeWarnings(), RiskStatus.HIGH_RISK);
+            return new Evaluation(RiskStatus.HIGH_RISK, flags, warnings, match, allAccounts, suspectAccounts);
         }
 
-        // 3. VERIFIED_OFFICIAL: at least 1 account AND every extracted account matches official campaign/whitelist
-        if (!allAccounts.isEmpty() && !hasInvalidQrCrc) {
+        // 3. VERIFIED_OFFICIAL: >= 1 account, no bad QR CRC, no OCR failure, and every extracted account verified
+        if (!allAccounts.isEmpty() && !hasInvalidQrCrc && !hasOcrError) {
             boolean allVerified = allAccounts.stream().allMatch(acc ->
                     (match.campaign() != null
                             && CacheSnapshot.campaignHasAccount(match.campaign(), acc.bankBin(), acc.normalizedStk()))
                             || snapshot.matchesOfficialAccount(acc.bankBin(), acc.normalizedStk()));
             if (allVerified) {
-                return new Evaluation(RiskStatus.VERIFIED_OFFICIAL, flags, match, allAccounts, List.of());
+                List<String> warnings = filterWarnings(extract.safeWarnings(), RiskStatus.VERIFIED_OFFICIAL);
+                return new Evaluation(RiskStatus.VERIFIED_OFFICIAL, flags, warnings, match, allAccounts, List.of());
             }
         }
 
-        // 4. SUSPICIOUS: image match only, narrative mention of official org, community flagged >= 3 IPs, or bad CRC
+        // 4. SUSPICIOUS: image match only, narrative mention of official org (with no accounts/solicitation),
+        //    community flagged >= 3 IPs, bad QR CRC, or OCR unavailable on attached image
         boolean suspicious = false;
         if (match.imageMatched() && !match.textMatched()) {
             flags.add(FlagCode.IMAGE_MATCH_ONLY);
@@ -283,52 +295,80 @@ public class PolicyEngineService {
         if (mentionsProtectedOrg && (allAccounts.isEmpty() || !hasSolicitation)) {
             suspicious = true;
         }
-        if (hasInvalidQrCrc) {
+        if (hasInvalidQrCrc || hasOcrError) {
             suspicious = true;
         }
         if (suspicious) {
-            return new Evaluation(RiskStatus.SUSPICIOUS, flags, match, allAccounts, suspectAccounts);
+            List<String> warnings = filterWarnings(extract.safeWarnings(), RiskStatus.SUSPICIOUS);
+            return new Evaluation(RiskStatus.SUSPICIOUS, flags, warnings, match, allAccounts, suspectAccounts);
         }
 
         // 5. UNVERIFIED
-        return new Evaluation(RiskStatus.UNVERIFIED, flags, match, allAccounts, suspectAccounts);
+        List<String> warnings = filterWarnings(extract.safeWarnings(), RiskStatus.UNVERIFIED);
+        return new Evaluation(RiskStatus.UNVERIFIED, flags, warnings, match, allAccounts, suspectAccounts);
     }
 
     private boolean hasQrTextMismatch(
             CacheSnapshot snapshot,
             List<ExtractedAccountDto> textAccounts,
-            List<ExtractedAccountDto> qrAccounts) {
+            List<ExtractedAccountDto> qrAccounts,
+            boolean hasUserTypedText) {
         if (textAccounts.isEmpty() || qrAccounts.isEmpty()) {
             return false;
         }
-        // Check direct intersection
-        for (ExtractedAccountDto t : textAccounts) {
+        if (hasUserTypedText) {
+            // Every decoded QR must match or belong to the same official org/campaign as at least one text account
             for (ExtractedAccountDto q : qrAccounts) {
-                if (CacheSnapshot.accountEquals(t.bankBin(), t.normalizedStk(), q.bankBin(), q.normalizedStk())) {
-                    return false;
+                if (!isAccountCoveredByAny(snapshot, q, textAccounts)) {
+                    return true;
                 }
             }
+            return false;
         }
-        // Exception: same official organization_id or same verified campaign_id
-        Set<String> textOrgs = new LinkedHashSet<>();
-        Set<Long> textCampaigns = new LinkedHashSet<>();
-        for (ExtractedAccountDto t : textAccounts) {
-            textOrgs.addAll(snapshot.findOrganizationIds(t.bankBin(), t.normalizedStk()));
-            textCampaigns.addAll(snapshot.findCampaignIds(t.bankBin(), t.normalizedStk()));
-        }
+        // OCR-only (no typed caption): partial OCR missing extra QRs is not a conflict,
+        // but OCR contradicting all QRs or producing an account outside QRs is a conflict.
+        boolean anyOverlap = false;
         for (ExtractedAccountDto q : qrAccounts) {
-            for (String org : snapshot.findOrganizationIds(q.bankBin(), q.normalizedStk())) {
-                if (textOrgs.contains(org)) {
-                    return false;
+            if (isAccountCoveredByAny(snapshot, q, textAccounts)) {
+                anyOverlap = true;
+                break;
+            }
+        }
+        if (!anyOverlap) {
+            return true;
+        }
+        for (ExtractedAccountDto t : textAccounts) {
+            if (!isAccountCoveredByAny(snapshot, t, qrAccounts)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean isAccountCoveredByAny(
+            CacheSnapshot snapshot, ExtractedAccountDto target, List<ExtractedAccountDto> candidates) {
+        Set<String> targetOrgs = snapshot.findOrganizationIds(target.bankBin(), target.normalizedStk());
+        Set<Long> targetCampaigns = snapshot.findCampaignIds(target.bankBin(), target.normalizedStk());
+        for (ExtractedAccountDto c : candidates) {
+            if (CacheSnapshot.accountEquals(target.bankBin(), target.normalizedStk(), c.bankBin(), c.normalizedStk())) {
+                return true;
+            }
+            if (!targetOrgs.isEmpty()) {
+                for (String org : snapshot.findOrganizationIds(c.bankBin(), c.normalizedStk())) {
+                    if (targetOrgs.contains(org)) {
+                        return true;
+                    }
                 }
             }
-            for (Long campId : snapshot.findCampaignIds(q.bankBin(), q.normalizedStk())) {
-                if (textCampaigns.contains(campId)) {
-                    return false;
+            if (!targetCampaigns.isEmpty()) {
+                for (Long campId : snapshot.findCampaignIds(c.bankBin(), c.normalizedStk())) {
+                    if (targetCampaigns.contains(campId)) {
+                        return true;
+                    }
                 }
             }
         }
-        return true;
+        return false;
     }
 
     private boolean hasConfirmedScamAccount(List<ExtractedAccountDto> accounts) {
@@ -440,6 +480,7 @@ public class PolicyEngineService {
                 limitation,
                 action,
                 List.copyOf(eval.flags()),
+                List.copyOf(eval.warnings()),
                 eval.extractedAccounts(),
                 diffMatch,
                 new AiAnalysisDto(aiStatus, retryable, ocrText, contextReasoning),
@@ -509,20 +550,6 @@ public class PolicyEngineService {
         return validImages;
     }
 
-    private ExtractResponse mergeExtracts(ExtractResponse first, ExtractResponse second) {
-        List<QrResultDto> qr = first.safeQrResults();
-        List<TextStkDto> stks = new ArrayList<>(first.safeTextStks());
-        stks.addAll(second.safeTextStks());
-        String normText = second.normalizedText() != null && !second.normalizedText().isBlank()
-                ? second.normalizedText()
-                : first.normalizedText();
-        List<String> grams = !second.safeWord2grams().isEmpty() ? second.safeWord2grams() : first.safeWord2grams();
-        return new ExtractResponse(
-                qr, stks, normText, grams, first.safeImageHashes(),
-                second.ocrExtractedText() != null ? second.ocrExtractedText() : first.ocrExtractedText(),
-                first.warnings());
-    }
-
     private List<ExtractedAccountDto> deduplicateAccounts(
             List<ExtractedAccountDto> qrAccounts, List<ExtractedAccountDto> textAccounts) {
         Map<String, ExtractedAccountDto> map = new LinkedHashMap<>();
@@ -539,6 +566,58 @@ public class PolicyEngineService {
         return status == RiskStatus.HIGH_RISK_ACCOUNT_SWAP
                 || status == RiskStatus.HIGH_RISK
                 || status == RiskStatus.VERIFIED_OFFICIAL;
+    }
+
+    private static boolean hasInvalidQrCrcWarning(List<String> warnings) {
+        for (String w : warnings) {
+            if (w == null) {
+                continue;
+            }
+            String lower = w.toLowerCase(java.util.Locale.ROOT);
+            if (lower.contains("crc-16") || lower.contains("crc sai") || lower.contains("sai crc")) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean hasOcrUnavailableWarning(List<String> warnings) {
+        for (String w : warnings) {
+            if (w != null && w.toLowerCase(java.util.Locale.ROOT).contains("ocr chưa sẵn sàng")) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static List<String> filterWarnings(List<String> rawWarnings, RiskStatus riskStatus) {
+        if (rawWarnings == null || rawWarnings.isEmpty()) {
+            return List.of();
+        }
+        List<String> out = new ArrayList<>();
+        for (String w : rawWarnings) {
+            if (w == null || w.isBlank()) {
+                continue;
+            }
+            if (riskStatus == RiskStatus.VERIFIED_OFFICIAL && w.contains("Không đọc được QR")) {
+                continue;
+            }
+            out.add(w);
+        }
+        return List.copyOf(out);
+    }
+
+    private static Set<String> findMentionedProtectedOrgIds(String normalizedText) {
+        if (normalizedText == null || normalizedText.isBlank()) {
+            return Set.of();
+        }
+        Set<String> orgIds = new LinkedHashSet<>();
+        for (Map.Entry<String, String> entry : PROTECTED_ORG_KEYWORD_TO_ID.entrySet()) {
+            if (normalizedText.contains(entry.getKey())) {
+                orgIds.add(entry.getValue());
+            }
+        }
+        return orgIds;
     }
 
     private static boolean containsAny(String normalizedText, List<String> keywords) {

@@ -57,6 +57,7 @@ public final class ScanDto {
             String limitationNote,
             String recommendedAction,
             List<FlagCode> flags,
+            List<String> warnings,
             List<ExtractedAccountDto> extractedAccounts,
             DiffMatchDto diffMatch,
             AiAnalysisDto aiAnalysis,

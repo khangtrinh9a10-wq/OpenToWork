@@ -213,25 +213,22 @@ class PolicyEngineAndMatcherTest {
     }
 
     @Test
-    void pass2OcrFallbackCatchesScreenshotAccountSwap() {
+    void pass1OcrCatchesScreenshotAccountSwapWithoutRunningPass2Ocr() {
         MockMultipartFile img = new MockMultipartFile("images", "shot.png", "image/png", new byte[] {1, 2, 3});
-        when(aiWorkerClient.extract(any(), any(), anyList()))
-                .thenReturn(new ExtractResponse(List.of(), List.of(), "", List.of(), List.of(), null, List.of()))
-                .thenReturn(new ExtractResponse(
-                        List.of(),
-                        List.of(new TextStkDto("970422", "MB Bank", "8888777766")),
-                        YAGI_TEXT,
-                        MatcherService.extractWord2Grams(YAGI_TEXT),
-                        List.of(),
-                        YAGI_TEXT,
-                        List.of()));
-        when(aiWorkerClient.analyzeAi(any(), anyBoolean(), anyList())).thenReturn(
-                new AnalyzeAiResponse("COMPLETED", YAGI_TEXT + " STK 8888777766", false, null, null));
+        when(aiWorkerClient.extract(any(), any(), anyList())).thenReturn(new ExtractResponse(
+                List.of(),
+                List.of(new TextStkDto("970422", "MB Bank", "8888777766")),
+                YAGI_TEXT,
+                MatcherService.extractWord2Grams(YAGI_TEXT),
+                List.of(),
+                YAGI_TEXT + " STK 8888777766",
+                List.of()));
 
         ScanVerifyResponse res = policyEngineService.verify(null, null, List.of(img), true);
 
         assertThat(res.riskStatus()).isEqualTo(RiskStatus.HIGH_RISK_ACCOUNT_SWAP);
         assertThat(res.flags()).contains(FlagCode.ACCOUNT_SWAP_DETECTED, FlagCode.OCR_FALLBACK_USED);
+        verify(aiWorkerClient, never()).analyzeAi(any(), anyBoolean(), anyList());
     }
 
     @Test
@@ -253,19 +250,24 @@ class PolicyEngineAndMatcherTest {
     }
 
     @Test
-    void keepsLayer1ResultWhenPass2OcrReExtractFails() {
+    void flagsAiContextContradictionWithoutReRunningOcrOnPass2() {
         MockMultipartFile img = new MockMultipartFile("images", "shot.png", "image/png", new byte[] {1, 2, 3});
-        when(aiWorkerClient.extract(any(), any(), anyList()))
-                .thenReturn(new ExtractResponse(List.of(), List.of(), "", List.of(), List.of(), null, List.of()))
-                .thenThrow(new AppException(HttpStatus.SERVICE_UNAVAILABLE, "AI_WORKER_UNAVAILABLE", "timeout", true));
+        when(aiWorkerClient.extract(any(), any(), anyList())).thenReturn(new ExtractResponse(
+                List.of(),
+                List.of(new TextStkDto("970422", "MB Bank", "4444555566")),
+                "ung ho hoan canh kho khan",
+                List.of("ung ho"),
+                List.of(),
+                "Nội dung OCR ủng hộ cá nhân 4444555566",
+                List.of()));
         when(aiWorkerClient.analyzeAi(any(), anyBoolean(), anyList())).thenReturn(
-                new AnalyzeAiResponse("COMPLETED", "Nội dung OCR", false, null, null));
+                new AnalyzeAiResponse("COMPLETED", null, true, "Ngữ cảnh không khớp chứng từ", null));
 
         ScanVerifyResponse res = policyEngineService.verify(null, null, List.of(img), true);
 
-        assertThat(res.riskStatus()).isEqualTo(RiskStatus.UNVERIFIED);
-        assertThat(res.aiAnalysis().aiStatus()).isEqualTo(AiStatus.UNAVAILABLE);
-        assertThat(res.aiAnalysis().retryable()).isTrue();
+        assertThat(res.riskStatus()).isEqualTo(RiskStatus.SUSPICIOUS);
+        assertThat(res.flags()).contains(FlagCode.AI_CONTEXT_CONTRADICTION, FlagCode.OCR_FALLBACK_USED);
+        verify(aiWorkerClient).analyzeAi(any(), org.mockito.ArgumentMatchers.eq(false), org.mockito.ArgumentMatchers.eq(List.of()));
     }
 
     @Test
@@ -334,5 +336,224 @@ class PolicyEngineAndMatcherTest {
 
         assertThat(res.riskStatus()).isEqualTo(RiskStatus.VERIFIED_OFFICIAL);
         assertThat(res.flags()).contains(FlagCode.OCR_FALLBACK_USED);
+    }
+
+    @Test
+    void sample3WithUnlistedImageAccountNeverVerifiesAndDoesNotRunDoubleOcr() {
+        String sample3 = "Hưởng ứng chương trình 65 năm nghĩa tình Việt Nam – Cuba do Hội Chữ thập đỏ Việt Nam "
+                + "phát động. Ủng hộ trực tiếp qua Ngân hàng Quân đội (MB Bank), số tài khoản 2022.";
+        String cubaContent = "hoi chu thap do viet nam phat dong chuong trinh van dong ung ho nhan dan cuba "
+                + "nhan ky niem 65 nam nghia tinh viet nam cuba tiep nhan dong gop qua tai khoan thien nguyen 2022 tai mb bank";
+        VerifiedCampaign cubaCamp = VerifiedCampaign.builder()
+                .id(20L).campaignCode("CAMP_2026_002")
+                .title("65 năm nghĩa tình Việt Nam – Cuba")
+                .normalizedContent(cubaContent)
+                .sourceName("Hội Chữ thập đỏ Việt Nam")
+                .sourceUrl("https://redcross.org.vn/cuba")
+                .verifiedAccounts(List.of(new VerifiedAccountJson("970422", "MB Bank", "2022", "REDCROSS")))
+                .verifiedAt(OffsetDateTime.now(ZoneOffset.UTC)).status("CLOSED")
+                .build();
+        OfficialWhitelist cubaWl = OfficialWhitelist.builder()
+                .id(3L).organizationId("REDCROSS_VN").organizationName("Hội Chữ thập đỏ Việt Nam")
+                .bankBin("970422").bankName("MB Bank").normalizedStk("2022")
+                .accountHolder("REDCROSS").sourceUrl("https://redcross.org.vn/cuba")
+                .verifiedAt(OffsetDateTime.now(ZoneOffset.UTC)).isActive(true)
+                .build();
+        when(cacheService.getSnapshot()).thenReturn(
+                CampaignCacheService.buildSnapshot(List.of(cubaWl), List.of(cubaCamp)));
+
+        MockMultipartFile img = new MockMultipartFile("images", "banner.png", "image/png", new byte[] {1, 2, 3});
+        when(aiWorkerClient.extract(any(), any(), anyList())).thenReturn(new ExtractResponse(
+                List.of(),
+                List.of(
+                        new TextStkDto("970422", "MB", "2022"),
+                        new TextStkDto("970422", "MB", "0000000002")),
+                cubaContent + " stk 0000000002 mb",
+                MatcherService.extractWord2Grams(cubaContent),
+                List.of(),
+                "STK: 0000000002 - MB",
+                List.of("Ảnh 1: Không đọc được QR. Thử tải ảnh rõ hơn hoặc dán STK vào ô văn bản.")));
+
+        for (boolean enableAi : new boolean[] {true, false}) {
+            ScanVerifyResponse res = policyEngineService.verify(sample3, null, List.of(img), enableAi);
+            assertThat(res.riskStatus()).isEqualTo(RiskStatus.HIGH_RISK_ACCOUNT_SWAP);
+            assertThat(res.extractedAccounts()).hasSize(2);
+            assertThat(res.flags()).contains(FlagCode.ACCOUNT_SWAP_DETECTED, FlagCode.OCR_FALLBACK_USED);
+        }
+        verify(aiWorkerClient, never()).analyzeAi(any(), anyBoolean(), anyList());
+
+        // Short caption + image with extra unverified STK must stay UNVERIFIED and analyzeAi must NOT re-run OCR
+        when(aiWorkerClient.extract(any(), any(), anyList())).thenReturn(new ExtractResponse(
+                List.of(),
+                List.of(
+                        new TextStkDto("970422", "MB", "2022"),
+                        new TextStkDto("970422", "MB", "0000000002")),
+                "stk 2022 mb stk 0000000002 mb",
+                List.of("stk 2022", "2022 mb"),
+                List.of(),
+                "STK: 0000000002 - MB",
+                List.of("Ảnh 1: Không đọc được QR.")));
+        when(aiWorkerClient.analyzeAi(any(), anyBoolean(), anyList()))
+                .thenReturn(new AnalyzeAiResponse("COMPLETED", null, false, null, null));
+
+        ScanVerifyResponse shortRes = policyEngineService.verify("STK 2022 MB", null, List.of(img), true);
+        assertThat(shortRes.riskStatus()).isEqualTo(RiskStatus.UNVERIFIED);
+        assertThat(shortRes.extractedAccounts()).hasSize(2);
+        verify(aiWorkerClient).analyzeAi(any(), org.mockito.ArgumentMatchers.eq(false), org.mockito.ArgumentMatchers.eq(List.of()));
+
+        // OCR failure warning while image is present must block VERIFIED_OFFICIAL
+        when(aiWorkerClient.extract(any(), any(), anyList())).thenReturn(new ExtractResponse(
+                List.of(),
+                List.of(new TextStkDto("970422", "MB", "2022")),
+                cubaContent,
+                MatcherService.extractWord2Grams(cubaContent),
+                List.of(),
+                null,
+                List.of("Ảnh 1: OCR chưa sẵn sàng.", "Ảnh 1: Không đọc được QR.")));
+        ScanVerifyResponse ocrFailRes = policyEngineService.verify(sample3, null, List.of(img), false);
+        assertThat(ocrFailRes.riskStatus()).isEqualTo(RiskStatus.SUSPICIOUS);
+        assertThat(ocrFailRes.warnings()).anyMatch(w -> w.contains("OCR chưa sẵn sàng"));
+
+        // Counter-example: image with no STK (plain photo, no OCR error) still allows VERIFIED_OFFICIAL
+        when(aiWorkerClient.extract(any(), any(), anyList())).thenReturn(new ExtractResponse(
+                List.of(),
+                List.of(new TextStkDto("970422", "MB", "2022")),
+                cubaContent,
+                MatcherService.extractWord2Grams(cubaContent),
+                List.of(),
+                null,
+                List.of("Ảnh 1: Không đọc được QR. Thử tải ảnh rõ hơn hoặc dán STK vào ô văn bản.")));
+        ScanVerifyResponse plainImgOk = policyEngineService.verify(sample3, null, List.of(img), false);
+        assertThat(plainImgOk.riskStatus()).isEqualTo(RiskStatus.VERIFIED_OFFICIAL);
+        assertThat(plainImgOk.warnings()).noneMatch(w -> w.contains("Không đọc được QR"));
+    }
+
+    @Test
+    void flagsBadQrCrcFromWarningsAndDetectsExtraMismatchedMultiQr() {
+        // 1) Worker omits bad-CRC QR from qr_results and reports CRC-16 in warnings
+        when(aiWorkerClient.extract(any(), any(), anyList())).thenReturn(new ExtractResponse(
+                List.of(),
+                List.of(new TextStkDto("970436", "Vietcombank", "0011001932418")),
+                "ung ho mttq",
+                List.of("ung ho"),
+                List.of(),
+                null,
+                List.of("CRC-16 sai hoặc thiếu. Hãy kiểm tra lại ảnh QR.")));
+
+        for (boolean enableAi : new boolean[] {true, false}) {
+            ScanVerifyResponse badCrc = policyEngineService.verify(
+                    "Ủng hộ MTTQ STK 0011001932418", "000201...6304DEAD", List.of(), enableAi);
+            assertThat(badCrc.riskStatus()).isEqualTo(RiskStatus.SUSPICIOUS);
+            assertThat(badCrc.flags()).contains(FlagCode.QR_CRC_INVALID);
+            assertThat(badCrc.warnings()).anyMatch(w -> w.contains("CRC-16"));
+            assertThat(badCrc.extractedAccounts())
+                    .noneMatch(acc -> "QR".equals(acc.source()));
+        }
+
+        // 2) If worker ever sends crcValid=false in qr_results, still flag QR_CRC_INVALID and withhold account
+        when(aiWorkerClient.extract(any(), any(), anyList())).thenReturn(new ExtractResponse(
+                List.of(new QrResultDto("bad", false, "970422", "MB", "0000000001", "QRIBFTTA", null)),
+                List.of(new TextStkDto("970436", "Vietcombank", "0011001932418")),
+                "ung ho mttq",
+                List.of("ung ho"),
+                List.of(),
+                null,
+                List.of()));
+        ScanVerifyResponse dtoBadCrc = policyEngineService.verify(
+                "Ủng hộ MTTQ STK 0011001932418", null, List.of(), false);
+        assertThat(dtoBadCrc.riskStatus()).isEqualTo(RiskStatus.SUSPICIOUS);
+        assertThat(dtoBadCrc.flags()).contains(FlagCode.QR_CRC_INVALID);
+        assertThat(dtoBadCrc.extractedAccounts())
+                .noneMatch(acc -> "0000000001".equals(acc.normalizedStk()));
+
+        // 3) Typed text has MB 0000000001, two QRs have MB 0000000001 and MB 0000000002 -> HIGH_RISK mismatch
+        when(aiWorkerClient.extract(any(), any(), anyList())).thenReturn(new ExtractResponse(
+                List.of(
+                        new QrResultDto("q1", true, "970422", "MB", "0000000001", "QRIBFTTA", null),
+                        new QrResultDto("q2", true, "970422", "MB", "0000000002", "QRIBFTTA", null)),
+                List.of(new TextStkDto("970422", "MB", "0000000001")),
+                "stk 0000000001 mb",
+                List.of("stk 0000000001"),
+                List.of(),
+                null,
+                List.of()));
+        ScanVerifyResponse multiQrMismatch = policyEngineService.verify(
+                "STK 0000000001 MB", null, List.of(), false);
+        assertThat(multiQrMismatch.riskStatus()).isEqualTo(RiskStatus.HIGH_RISK);
+        assertThat(multiQrMismatch.flags()).contains(FlagCode.QR_TEXT_ACCOUNT_MISMATCH);
+
+        // 4) Counter-example: typed text has VCB 0011001932418, QRs have VCB + BIDV from same MTTQ org -> VERIFIED_OFFICIAL
+        when(aiWorkerClient.extract(any(), any(), anyList())).thenReturn(new ExtractResponse(
+                List.of(
+                        new QrResultDto("q1", true, "970436", "Vietcombank", "0011001932418", "QRIBFTTA", null),
+                        new QrResultDto("q2", true, "970418", "BIDV", "1200979797", "QRIBFTTA", null)),
+                List.of(new TextStkDto("970436", "Vietcombank", "0011001932418")),
+                "ung ho mttq",
+                List.of("ung ho"),
+                List.of(),
+                null,
+                List.of()));
+        ScanVerifyResponse multiQrSameOrg = policyEngineService.verify(
+                "Ủng hộ MTTQ STK 0011001932418", null, List.of(), false);
+        assertThat(multiQrSameOrg.riskStatus()).isEqualTo(RiskStatus.VERIFIED_OFFICIAL);
+        assertThat(multiQrSameOrg.flags()).doesNotContain(FlagCode.QR_TEXT_ACCOUNT_MISMATCH);
+
+        // 5) Counter-example: image-only partial OCR (no typed text) with 2 QRs must NOT falsely trigger mismatch
+        MockMultipartFile img = new MockMultipartFile("images", "multi.png", "image/png", new byte[] {1, 2, 3});
+        when(aiWorkerClient.extract(any(), any(), anyList())).thenReturn(new ExtractResponse(
+                List.of(
+                        new QrResultDto("q1", true, "970422", "MB", "0000000001", "QRIBFTTA", null),
+                        new QrResultDto("q2", true, "970422", "MB", "0000000002", "QRIBFTTA", null)),
+                List.of(new TextStkDto("970422", "MB", "0000000001")),
+                "stk 0000000001 mb",
+                List.of("stk 0000000001"),
+                List.of(),
+                "STK 0000000001 MB",
+                List.of()));
+        ScanVerifyResponse partialOcr = policyEngineService.verify(null, null, List.of(img), false);
+        assertThat(partialOcr.riskStatus()).isEqualTo(RiskStatus.UNVERIFIED);
+        assertThat(partialOcr.flags()).doesNotContain(FlagCode.QR_TEXT_ACCOUNT_MISMATCH);
+    }
+
+    @Test
+    void separatesIncompleteSeedFromOrgImpersonation() {
+        // Notice mentioning MTTQ + solicitation with 2 whitelisted MTTQ accounts AND 2 unseeded accounts
+        // (like chinhphu_3.jpg): must NOT falsely fire ORG_IMPERSONATION -> UNVERIFIED
+        MockMultipartFile img = new MockMultipartFile("images", "chinhphu_3.jpg", "image/jpeg", new byte[] {1, 2, 3});
+        when(aiWorkerClient.extract(any(), any(), anyList())).thenReturn(new ExtractResponse(
+                List.of(
+                        new QrResultDto("q1", true, "970436", "Vietcombank", "0011001932418", "QRIBFTTA", null),
+                        new QrResultDto("q2", true, "970418", "BIDV", "1200979797", "QRIBFTTA", null),
+                        new QrResultDto("q3", true, "970436", "Vietcombank", "0011001932999", "QRIBFTTA", null),
+                        new QrResultDto("q4", true, "970415", "VietinBank", "110602391111", "QRIBFTTA", null)),
+                List.of(
+                        new TextStkDto("970436", "Vietcombank", "0011001932418"),
+                        new TextStkDto("970436", "Vietcombank", "0011001932999"),
+                        new TextStkDto("970415", "VietinBank", "110602391111")),
+                "ban cuu tro trung uong mttq tiep nhan ung ho chuyen khoan",
+                List.of("ban cuu", "cuu tro"),
+                List.of(),
+                "Ban Cứu trợ Trung ương MTTQ tiếp nhận ủng hộ",
+                List.of()));
+
+        ScanVerifyResponse partialSeed = policyEngineService.verify(null, null, List.of(img), false);
+        assertThat(partialSeed.riskStatus()).isEqualTo(RiskStatus.UNVERIFIED);
+        assertThat(partialSeed.flags()).doesNotContain(FlagCode.ORG_IMPERSONATION);
+        assertThat(partialSeed.extractedAccounts().stream().filter(a -> a.isVerified()).map(a -> a.normalizedStk()).distinct().count()).isGreaterThanOrEqualTo(2);
+        assertThat(partialSeed.extractedAccounts().stream().filter(a -> !a.isVerified()).map(a -> a.normalizedStk()).distinct()).containsExactlyInAnyOrder("0011001932999", "110602391111");
+
+        // Counter-example: MTTQ solicitation with ONLY unwhitelisted account must still fire ORG_IMPERSONATION
+        when(aiWorkerClient.extract(any(), any(), anyList())).thenReturn(new ExtractResponse(
+                List.of(),
+                List.of(new TextStkDto("970422", "MB", "0999888777")),
+                "ban cuu tro trung uong mttq keu goi chuyen khoan ung ho stk 0999888777",
+                List.of("ban cuu", "cuu tro"),
+                List.of(),
+                null,
+                List.of()));
+        ScanVerifyResponse impersonation = policyEngineService.verify(
+                "MTTQ kêu gọi chuyển khoản ủng hộ STK 0999888777", null, List.of(), false);
+        assertThat(impersonation.riskStatus()).isEqualTo(RiskStatus.HIGH_RISK);
+        assertThat(impersonation.flags()).contains(FlagCode.ORG_IMPERSONATION);
     }
 }

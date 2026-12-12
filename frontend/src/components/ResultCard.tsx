@@ -76,9 +76,14 @@ export function ResultCard({
   const style = STATUS_STYLE[result.risk_status];
   const StatusIcon = style.icon;
 
+  const safeExtractedAccounts = result.extracted_accounts.filter(
+    (acc) => !(acc.source === "QR" && acc.qr_crc_valid === false)
+  );
+  const hasInvalidQrCrc = result.flags.includes("QR_CRC_INVALID");
+
   const verifiedAtRaw =
     result.diff_match?.verified_at ??
-    result.extracted_accounts.find((acc) => acc.verified_at)?.verified_at ??
+    safeExtractedAccounts.find((acc) => acc.verified_at)?.verified_at ??
     null;
   const verifiedAtFormatted = formatIsoDateVi(verifiedAtRaw);
 
@@ -88,7 +93,7 @@ export function ResultCard({
   const structuredOcr = result.ai_analysis.ocr_extracted_text
     ? parseStructuredOcr(
         result.ai_analysis.ocr_extracted_text,
-        result.extracted_accounts
+        safeExtractedAccounts
       )
     : null;
 
@@ -186,6 +191,20 @@ export function ResultCard({
             </ul>
           )}
 
+          {hasInvalidQrCrc && (
+            <div
+              role="alert"
+              className="rounded-xl border border-[#dc2626]/25 bg-[#fef2f2] p-3.5"
+            >
+              <p className="text-[13px] font-medium text-[#991b1b]">
+                Mã QR bị lỗi hoặc sai checksum CRC-16
+              </p>
+              <p className="mt-1 text-[12px] leading-relaxed text-[#7f1d1d]">
+                Hệ thống không thể xác minh toàn vẹn mã QR nên không xác nhận bài đăng và không hiển thị tài khoản từ mã QR hỏng. Hãy kiểm tra ảnh gốc hoặc tự đối chiếu nguồn chính thống.
+              </p>
+            </div>
+          )}
+
           {result.warnings && result.warnings.length > 0 && (
             <div className="rounded-xl border border-[#b45309]/25 bg-[#fffbeb]/80 p-3.5">
               <p className="text-[12px] font-medium text-[#92400e]">
@@ -245,7 +264,7 @@ export function ResultCard({
         {result.diff_match && <DiffView diff={result.diff_match} />}
 
         {/* Moment 2: Bảng chứng thực tài khoản đã bóc tách (thẻ dọc trên mobile, bảng trên >= sm) */}
-        {result.extracted_accounts.length > 0 && (
+        {safeExtractedAccounts.length > 0 && (
           <div className="space-y-2">
             <h3 className="text-[13px] font-medium text-[#5e554a]">
               Tài khoản bóc tách từ nội dung kiểm tra
@@ -253,7 +272,7 @@ export function ResultCard({
 
             {/* Mobile (< 640px): Danh sách thẻ dọc không cắt số tài khoản */}
             <ul className="space-y-2 sm:hidden">
-              {result.extracted_accounts.map((acc, idx) => (
+              {safeExtractedAccounts.map((acc, idx) => (
                 <li
                   key={`mobile-${acc.normalized_stk}-${idx}`}
                   className="rounded-xl border border-[#1f1b16]/10 bg-[#f7f4ee]/60 p-3"
@@ -304,7 +323,7 @@ export function ResultCard({
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-[#1f1b16]/10 bg-[#fdfbf7]">
-                  {result.extracted_accounts.map((acc, idx) => (
+                  {safeExtractedAccounts.map((acc, idx) => (
                     <tr key={`desktop-${acc.normalized_stk}-${idx}`}>
                       <td className="px-3 py-2.5 font-mono text-[12px] text-[#5e554a]">
                         {acc.source}

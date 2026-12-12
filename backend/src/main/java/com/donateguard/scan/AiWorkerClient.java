@@ -70,6 +70,10 @@ public class AiWorkerClient {
         public List<ImageHashDto> safeImageHashes() {
             return imageHashes != null ? imageHashes : List.of();
         }
+
+        public List<String> safeWarnings() {
+            return warnings != null ? warnings : List.of();
+        }
     }
 
     // Compatible with both contract spec and Long's current ai/app/main.py payload
@@ -109,12 +113,20 @@ public class AiWorkerClient {
     }
 
     public ExtractResponse extract(String text, String qrRawPayload, List<MultipartFile> images) {
+        return extract(text, qrRawPayload, images, hasNonEmptyImages(images));
+    }
+
+    public ExtractResponse extract(
+            String text, String qrRawPayload, List<MultipartFile> images, boolean needOcr) {
         MultiValueMap<String, Object> body = new LinkedMultiValueMap<>();
         if (text != null && !text.isBlank()) {
             body.add("text", text);
         }
         if (qrRawPayload != null && !qrRawPayload.isBlank()) {
             body.add("qr_raw_payload", qrRawPayload);
+        }
+        if (needOcr) {
+            body.add("need_ocr", "true");
         }
         attachImages(body, images);
 
@@ -173,6 +185,10 @@ public class AiWorkerClient {
             log.warn("AI worker /v1/analyze-ai degraded to UNAVAILABLE: {}", ex.getClass().getSimpleName());
             return AnalyzeAiResponse.unavailable();
         }
+    }
+
+    private static boolean hasNonEmptyImages(List<MultipartFile> images) {
+        return images != null && images.stream().anyMatch(f -> f != null && !f.isEmpty());
     }
 
     private void attachImages(MultiValueMap<String, Object> body, List<MultipartFile> images) {

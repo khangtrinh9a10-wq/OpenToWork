@@ -99,14 +99,24 @@ const OCR_NOISE_NAME_RE =
 export function parseStructuredOcr(
   rawOcrText: string,
   extractedAccounts?: Array<{
+    source?: string;
     bank_name: string | null;
     normalized_stk: string;
+    qr_crc_valid?: boolean | null;
   }>
 ): StructuredOcrInfo {
   const lines = rawOcrText
     .split(/\r?\n/)
     .map((line) => line.trim())
     .filter(Boolean);
+
+  const ocrDigitsOnly = rawOcrText.replace(/\D/g, "");
+  const ocrMatchedAccounts = (extractedAccounts ?? []).filter((acc) => {
+    if (acc.qr_crc_valid === false) return false;
+    if (acc.source === "OCR") return true;
+    if (acc.source === "QR") return false;
+    return Boolean(acc.normalized_stk && ocrDigitsOnly.includes(acc.normalized_stk));
+  });
 
   const joinedWithSpaces = lines.join(" ");
   const mergedLines: string[] = [];
@@ -119,9 +129,9 @@ export function parseStructuredOcr(
   }
   const providerHaystack = `${joinedWithSpaces}\n${mergedLines.join("\n")}`;
 
-  // 1. Ngân hàng / Ví điện tử (ưu tiên bank_name đã trích xuất chính xác từ Backend)
+  // 1. Ngân hàng / Ví điện tử (ưu tiên khớp từ ảnh OCR, fallback quét tên ngân hàng trong OCR)
   let provider: string | null =
-    extractedAccounts?.find((a) => a.bank_name)?.bank_name ?? null;
+    ocrMatchedAccounts.find((a) => a.bank_name)?.bank_name ?? null;
   if (!provider) {
     for (const item of OCR_PROVIDER_PATTERNS) {
       if (item.pattern.test(providerHaystack)) {
@@ -163,9 +173,9 @@ export function parseStructuredOcr(
     }
   }
 
-  // 3. Số tài khoản (ưu tiên normalized_stk từ Backend; fallback đọc chuỗi số/số đã che trong OCR)
+  // 3. Số tài khoản (ưu tiên tài khoản thực sự có trong văn bản OCR; fallback đọc chuỗi số/số đã che trong OCR)
   let accountNumber: string | null =
-    extractedAccounts?.find((a) => a.normalized_stk)?.normalized_stk ?? null;
+    ocrMatchedAccounts.find((a) => a.normalized_stk)?.normalized_stk ?? null;
 
   if (!accountNumber) {
     for (const line of lines) {
