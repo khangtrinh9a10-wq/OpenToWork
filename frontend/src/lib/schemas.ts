@@ -39,7 +39,7 @@ export const ExtractedAccountDtoSchema = z.object({
   bank_name: z.string().nullable(),
   normalized_stk: z.string(),
   is_verified: z.boolean(),
-  verified_at: z.string().nullable(),
+  verified_at: z.string().nullable().optional(),
   qr_crc_valid: z.boolean().nullable(),
 });
 export type ExtractedAccountDto = z.infer<typeof ExtractedAccountDtoSchema>;
