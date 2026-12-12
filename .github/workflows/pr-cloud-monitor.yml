@@ -6,15 +6,22 @@ on:
   pull_request:
     branches:
       - master
+    types:
+      - opened
+      - synchronize
+      - reopened
+      - ready_for_review
+  push:
+    branches:
+      - master
   workflow_dispatch:
-
-concurrency:
-  group: pr-cloud-monitor-${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
-  cancel-in-progress: false
 
 jobs:
   pr-safety-check:
     if: github.event_name == 'pull_request'
+    concurrency:
+      group: pr-safety-${{ github.event.pull_request.number || github.ref }}
+      cancel-in-progress: true
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -81,7 +88,12 @@ jobs:
           print(f"Safety check passed for {len(files)} changed file(s).")
 
   monitor-and-merge:
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    needs:
+      - pr-safety-check
+    if: always() && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || github.event_name == 'push' || (github.event_name == 'pull_request' && needs.pr-safety-check.result == 'success' && github.event.pull_request.head.repo.full_name == github.repository))
+    concurrency:
+      group: pr-cloud-monitor-merge
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     permissions:
       contents: write
