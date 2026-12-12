@@ -17,11 +17,4 @@ public interface VerifiedCampaignRepository extends JpaRepository<VerifiedCampai
             ORDER BY c.verifiedAt DESC
             """)
     List<VerifiedCampaign> search(@Param("q") String q);
-
-    @Query(value = """
-            SELECT id, campaign_code, title, normalized_content, source_name, source_url,
-                   status, verified_at, image_phashes, image_dhashes
-            FROM verified_campaigns
-            """, nativeQuery = true)
-    List<Object[]> findCacheRows();
 }

@@ -11,10 +11,14 @@ public interface ReportedCloneRepository extends JpaRepository<ReportedClone, Lo
     List<ReportedClone> findByNormalizedStkInAndReviewStatus(Collection<String> stks, String reviewStatus);
 
     @Query("""
-            SELECT COUNT(DISTINCT r.reporterIpHash)
+            SELECT r.normalizedStk
             FROM ReportedClone r
-            WHERE r.normalizedStk = :stk
+            WHERE r.normalizedStk IN :stks
               AND r.reviewStatus <> 'REJECTED'
+            GROUP BY r.normalizedStk
+            HAVING COUNT(DISTINCT r.reporterIpHash) >= :threshold
             """)
-    long countDistinctReportersByStk(@Param("stk") String normalizedStk);
+    List<String> findCommunityFlaggedStks(
+            @Param("stks") Collection<String> stks,
+            @Param("threshold") long threshold);
 }

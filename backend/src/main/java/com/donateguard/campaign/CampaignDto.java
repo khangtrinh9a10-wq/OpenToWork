@@ -1,20 +1,19 @@
 package com.donateguard.campaign;
 
+import com.fasterxml.jackson.annotation.JsonProperty;
 import java.time.OffsetDateTime;
 import java.util.List;
-import tools.jackson.databind.PropertyNamingStrategies;
-import tools.jackson.databind.annotation.JsonNaming;
 
 public final class CampaignDto {
 
     private CampaignDto() {}
 
-    @JsonNaming(PropertyNamingStrategies.SnakeCaseStrategy.class)
+    // Explicit @JsonProperty works identically across Jackson 2, Jackson 3, and Hibernate's JSONB mapper
     public record VerifiedAccountJson(
-            String bankBin,
-            String bankName,
-            String normalizedStk,
-            String accountHolder) {}
+            @JsonProperty("bank_bin") String bankBin,
+            @JsonProperty("bank_name") String bankName,
+            @JsonProperty("normalized_stk") String normalizedStk,
+            @JsonProperty("account_holder") String accountHolder) {}
 
     public record VerifiedCampaignSummary(
             Long id,
